@@ -1,0 +1,255 @@
+{
+  "PullRequest": {
+    "Number": 350774,
+    "Title": "typescript: show and stop JS/TS language service crash loops",
+    "Body": "Fixes #350734\n\nOn large projects, the JS/TS language service (which powers IntelliSense, errors and Go to Definition) can run out of memory and crash. VS Code then restarted it forever.\n\n**Before:** With Copilot Chat enabled, which is the default, nothing told the user. The status bar showed \"Initializing\" forever, while every restart used CPU and memory until it crashed again. Without plugins, one generic \"The JS/TS language service crashed.\" warning appeared, with no cause and no way out. In both cases the loop never stopped.\n\nhttps://github.com/user-attachments/assets/27301e25-bef2-417f-a650-5bdda1a6dca5\n\n**After:** After 5 crashes within an hour, the language service stops and shows an error, however long each run lasted. When a crash looks like running out of memory, the notification says so, shows the current `js/ts.tsserver.maxMemory` value and offers **Configure Memory Limit**. Raising the limit restarts the stopped service. Copilot Chat is still never named as the cause of a crash, as intended in #325405.\n\nhttps://github.com/user-attachments/assets/9c279f5b-2471-4a31-9d6c-6d73890078d3\n\nMeasured locally in Code OSS with the limit set to 384 MB, over 5 minutes after opening the same file: with only Copilot Chat's plugin, 17 crashes and 176 s of language service CPU time with no notification became 5 crashes and 40 s, with the service stopped after 57 s. Without plugins, 12 crashes and 140 s became 5 crashes and 45 s.\n\n\u003cdetails\u003e\n\u003csummary\u003eDetails\u003c/summary\u003e\n\n### Root cause\n\nAll in `serviceExited` in `typescriptServiceClient.ts`:\n\n1. **Silent with only Copilot Chat's plugin.** `pluginsForCrashPrompt` leaves out Copilot Chat (#325405), and every prompt was guarded by `if (pluginsForCrashPrompt.length) … else if (!plugins.length) …`. With only Copilot Chat's plugin neither holds, so no prompt was ever shown.\n2. **Slow loops were never stopped.** The service was only given up on when the 6th crash came less than 10 s after the last start. An out-of-memory run on a large project lasts from seconds to minutes, so the counter was reset and the loop started over.\n3. **In Insiders and Code OSS the counter never got past 1.** The single-crash branch reset `numberRestarts` on every crash.\n4. **No hint for running out of memory.** The `SIGABRT` exit was logged but not used.\n5. **A crash right after a restart was treated as intentional.** `restartTsServer` sets `isRestarting` and kills the old server, whose exit is then dropped by the generation `token` check before the flag is cleared. The next real crash was handled as an intentional kill: no restart and no notification. This affects every restart (configuration change, plugin or version change, *TypeScript: Restart TS Server*), including raising the limit while the loop runs.\n\n### Changes\n\n- `tsServer/crashPolicy.ts` (new):\n  - `TsServerCrashTracker` counts unexpected exits in a one-hour sliding window. Occasional crashes in a long session are forgotten.\n  - `isOutOfMemoryLikeExit`: `SIGABRT` on POSIX or exit code 134 on Windows, which is how V8's heap-limit abort is reported.\n  - `getCrashResponse`, a pure function that decides whether to restart and what the prompt contains.\n- `typescriptServiceClient.ts`:\n  - `serviceExited` receives the exit event and builds a single message from the policy. The stop error is always shown, even while an earlier crash warning is open; warnings are still deduplicated.\n  - A configuration change after the service stopped calls `restartTsServer(true)`, which also resets the crash count.\n  - `startService` clears `isRestarting` when it starts a new server generation (cause 5).\n  - The `serviceExited` telemetry event now fires whenever the service gives up. Before, it only fired for instant crash loops.\n- `test/unit/crashPolicy.test.ts` (new): the sliding window, and the prompt decision for each plugin setup.\n\n| Situation | Before | After |\n|---|---|---|\n| A single crash, only Copilot Chat's plugin | Nothing | Nothing, unless it looks like out of memory |\n| A single crash, no or other plugins, Insiders/Code OSS | Warning | Same |\n| Out-of-memory-like exit | No hint | Warning with the current limit + **Configure Memory Limit**, in every quality and plugin setup |\n| 5 crashes within an hour | Only stopped if the last run lasted \u003c 10 s (Stable), silent with only Copilot Chat | Stops with an error. Copilot Chat isn't blamed; other plugins still get the \"may be caused by a plugin\" text |\n| Configuration changes after the stop | Nothing until *Restart TS Server* | Restarts with a fresh crash count |\n| Crash right after a restart | Not restarted, nothing shown | Restarted and counted |\n\n### Recovery\n\nhttps://github.com/user-attachments/assets/02a05776-845b-40aa-84f5-df21294e657a\n\nAfter the stop, **Configure Memory Limit** opens Settings filtered to `@id:js/ts.tsserver.maxMemory`. Raising it to 4096 restarted the service without *Restart TS Server*. The project loaded after 39 s with no crash, and a hover on `Emitter` returned `(alias) class Emitter\u003cT\u003e`.\n\nCause 5 was checked from that state: lowering the limit back to 384 MB while TS Server ran killed and restarted it. Each following crash was restarted and counted, and the stop error appeared after the 5th one.\n\n### Not changed\n\n- **The default heap size (3072 MB)** is a policy decision. Electron's bundled Node caps the heap at about 4 GB anyway: with `--max-old-space-size=8192`, `heap_size_limit` is 4192 MB. That is why the setting's description mentions `js/ts.tsserver.node.path`, and why the button opens the setting instead of picking a value.\n- **Stop rather than back off.** A loop whose runs each last longer than about 12 minutes doesn't reach 5 crashes within the hour, but its out-of-memory exits still show the hint.\n- **Out-of-memory detection is a heuristic.** Other V8 fatal errors abort the same way, so the message says \"may have\". The server's stderr, which contains `JavaScript heap out of memory`, is still not read.\n- **Web:** the browser TS Server never reports exits, so nothing changes there.\n\n### How to test\n\n1. Open a large project that uses the JS TS Server, for example this repository without the TypeScript native preview.\n2. Set `js/ts.tsserver.maxMemory` to 384 and open a TypeScript file, for example `src/vs/workbench/browser/workbench.ts`.\n3. A warning about running out of memory appears at the first crash, and an error after the 5th. TS Server is no longer restarted.\n4. Click **Configure Memory Limit** and raise the limit: the service restarts and the project loads.\n\n### Validation\n\n- `node_modules/.bin/tsc -p extensions/typescript-language-features/tsconfig.json --noEmit`: passed\n- `pnpm run precommit \u003cchanged files\u003e` (hygiene and oxlint): passed\n- `pnpm run build-fast`: passed\n- `./scripts/test-integration.sh --suite typescript --grep \"TS Server crash policy|Generation guarded|Notification security\"`: 6 passing, 2 of them new\n- Live in Code OSS: the same scenario before and after, 5 minutes each, with only Copilot Chat's plugin and with no plugins, plus the recovery and restart checks above. A debugger on the extension host recorded every notification the extension showed, and a script sampled the TS Server processes and the TypeScript log every 2 s. The live runs used the branch before it was rebased onto current `main`; the checks above were re-run after the rebase.\n- Layer checks don't apply: the change stays inside the built-in TypeScript extension.\n\n\u003c/details\u003e\n",
+    "URL": "https://github.com/microsoft/vscode/pull/350774",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "benibenj",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "d7885d3da4a36d9ce6e51a1ee2d4710883450396",
+    "HeadRef": "agents/oom-crash-loop-investigation-fix",
+    "HeadSHA": "af635465162a924ecaed8909be15ace219a9dae4",
+    "CreatedAt": "2026-11-27T17:08:03Z",
+    "UpdatedAt": "2026-11-27T17:15:11Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "extensions/typescript-language-features/src/tsServer/crashPolicy.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 75,
+      "BasePath": "extensions/typescript-language-features/src/typescriptServiceClient.ts",
+      "BaseLine": 673,
+      "IntroducingPath": "extensions/typescript/src/typescriptServiceClient.ts",
+      "IntroducingCommit": "aa3d327cb7397b2f1450bcc93a66b4a6bf8f1aeb",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "cpu",
+      "Mechanism": "An unexpected exit after a run exceeding ten seconds never disabled automatic restart, even after repeated failures. Every retry created a new TS server generation and reloaded the same project and synchronized documents, causing sustained CPU/GC and subprocess churn without progress on a heap-limited project.",
+      "Symptom": "Repeated heap-limited project loading consumes CPU and memory while IntelliSense remains unavailable; runs lasting seconds to minutes escaped the previous stop condition indefinitely.",
+      "FixedBehavior": "Count all unexpected exits in a sliding one-hour window and allow only the first four automatic restarts; the fifth crash stops the service until explicit recovery. This bounds repeated child-process creation and project/model reconstruction for slow crash loops as well as immediate ones.",
+      "Evidence": "The deleted serviceExited branch only set startService=false when numberRestarts\u003e5 and Date.now()-lastStart\u003c10 seconds (base line 673). If each run took longer than 10 seconds, it reset the counter but still reached startService(true), indefinitely. startService calls TypeScriptServerSpawner.spawn; spawner.ts creates one to three child processes through ElectronServiceProcessFactory.fork, and serviceStarted(true) reopens all synchronized buffers and requests diagnostics. Thus a large project that repeatedly exhausts the configured heap during loading repeatedly pays process creation, project loading and GC costs. The added crashPolicy.ts:75 stops at the fifth crash counted within the one-hour window, and typescriptServiceClient.ts sets hasServerFatallyCrashedTooManyTimes, preventing ensureServiceStarted from bypassing the stop. The new slow-loop unit case covers crashes three minutes apart. Blame identifies the commit introducing the old ten-second gate; confidence is based on the traced code rather than the unverified timing claims in the PR description.",
+      "Confidence": 0.99
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "cleanup-lifecycle",
+      "cache-lifecycle",
+      "boundary-fanout",
+      "concurrency-burst",
+      "serialization-allocation",
+      "missing-coalescing"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Desktop or remote JS/TS project repeatedly crashes during loading, including heap exhaustion minutes after startup.",
+        "CriticalPath": "An unexpected main/semantic process exit invokes serviceExited, which resets watchers/loading state, records the crash and either starts a replacement immediately or stops. Project loading and model synchronization must finish before full semantic IntelliSense returns. Notification dismissal is not awaited.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "extensions/typescript-language-features/src/tsServer/spawner.ts:spawn/spawnTsServer; tsServer/serverProcess.electron.ts:ElectronServiceProcessFactory.fork",
+            "Operation": "Fork bundled Node/Electron or spawn configured Node to run TS server; terminate sibling servers when the primary exits.",
+            "Cardinality": "One to three subprocesses per generation, independent of document and workspace-folder counts. Four automatic replacement generations at most for five crashes within an hour, unless explicitly reset by recovery.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same process topology was recreated indefinitely for crashes whose last run exceeded ten seconds; this diff bounds those retries.",
+            "CriticalPathEffect": "Process startup and subsequent project rebuilding gate semantic service recovery."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "extensions/typescript-language-features/src/tsServer/serverProcess.electron.ts:fork; tsServer/versionProvider.electron.ts:localVersion/getTypeScriptVersion; tsServer/logDirectoryProvider.electron.ts:getNewLogDirectory",
+            "Operation": "Check server executable existence, probe/read TypeScript package versions for spawn metadata, and optionally allocate log/trace directories.",
+            "Cardinality": "Executable check per child process; version discovery scales with workspace roots when no explicit local tsdk is configured, including repeated localVersion getters in existing spawn telemetry. Optional log/trace directory allocation per process.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical work per generation; the diff reduces total generations during crash loops.",
+            "CriticalPathEffect": "Extension-host synchronous launch preparation precedes replacement startup. Project filesystem reads then occur in the server subprocess."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/typescript-language-features/src/typescriptServiceClient.ts:serviceStarted; tsServer/bufferSyncSupport.ts:BufferSynchronizer.flush/GetErrRequest; tsServer/server.ts:RequestRouter",
+            "Operation": "Send configure/compiler options/plugin configuration, grouped updateOpen document contents, and grouped diagnostic requests.",
+            "Cardinality": "Shared configure/updateOpen dispatch to the configured server set, not one launch or IPC call per workspace root. All reopened buffers are collected into updateOpen; payload bytes scale with total synchronized document text. Plugin configuration scales with configured plugin entries; diagnostics groups eligible resources.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same batching and routing occurred on every retry; fewer retries now repeat the serialization and project reconstruction.",
+            "CriticalPathEffect": "Model synchronization and server-side parsing precede useful semantic responses. Existing request queues preserve per-server ordering."
+          }
+        ],
+        "ScalingInput": "Number of unexpected crashes within an hour; one to three server processes per generation; workspace roots for version probes; synchronized document bytes and project size for reconstruction.",
+        "EffectiveConcurrency": "Retries are sequential per client generation, not per document or workspace folder. Each generation creates one to three server processes, normally syntax plus semantic; diagnostics is optional. Old sibling processes are killed after exit forwarding, so brief generation overlap is possible as before. The fifth crash within an hour prevents further automatic generations.",
+        "CacheBehavior": "Each new process loses its project/model cache and starts cold; OS filesystem caching may remain warm. Existing version manager and log-root lazy state survive. Buffer synchronization still batches by normalized resource. Crash timestamps stop growing at five on the automatic path, expire on subsequent records, and reset on explicit recovery.",
+        "MechanismConfidence": "High: exit forwarding, process creation, batched model replay, stop guard and sliding-window test are directly traced.",
+        "MagnitudeUncertainty": "Actual load/GC duration and the prevalence of heap-limited large projects are not measured in this read-only review; supplied PR timing claims were not treated as verified measurements.",
+        "Verdict": "No introduced regression. This is a concrete fix for repeated expensive crash-loop reconstruction; introducing-commit provenance was submitted separately."
+      },
+      {
+        "Scenario": "Healthy service startup and manual/configuration/plugin-triggered restart, followed by a genuine crash in the new generation.",
+        "CriticalPath": "restartTsServer kills the current generation and starts a new one; the generation token filters old exits. Clearing isRestarting at new-generation creation allows a later genuine exit to follow the bounded crash policy.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "extensions/typescript-language-features/src/typescriptServiceClient.ts:restartTsServer/startService; tsServer/spawner.ts:spawn",
+            "Operation": "Kill old server processes and spawn replacement processes.",
+            "Cardinality": "One server set per explicit/effective configuration/plugin restart, plus bounded automatic recovery if the replacement subsequently crashes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Explicit restart already killed/spawned the same process set. An uncleared isRestarting flag could suppress recovery from the new generation's first real crash; the diff restores intended recovery rather than introducing uncontrolled fan-out.",
+            "CriticalPathEffect": "Replacement loading gates restored semantic features."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "extensions/typescript-language-features/src/tsServer/versionProvider.electron.ts:getTypeScriptVersion; tsServer/serverProcess.electron.ts:fork; tsServer/logDirectoryProvider.electron.ts:getNewLogDirectory",
+            "Operation": "Existing executable/version probes and optional log/trace allocation for replacement generation.",
+            "Cardinality": "Launch checks per process and metadata probes per workspace root or configured version; unchanged per-generation cardinality.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same checks and allocations on explicit restart; restored crash recovery can repeat them a bounded number of times.",
+            "CriticalPathEffect": "Synchronous preparation before launch; no new per-document filesystem boundary."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/typescript-language-features/src/typescriptServiceClient.ts:serviceStarted; tsServer/bufferSyncSupport.ts:BufferSynchronizer.flush",
+            "Operation": "Replay configurations and grouped document contents to replacement servers.",
+            "Cardinality": "Batched document replay broadcast to the server set, with total text bytes controlling allocation; no new per-file request pattern.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical replay for explicit restart; same batching applies to newly restored crash recovery.",
+            "CriticalPathEffect": "Ordered protocol replay precedes semantic readiness."
+          }
+        ],
+        "ScalingInput": "Frequency of explicit restarts and subsequent unexpected crashes, process topology, synchronized document bytes and workspace roots.",
+        "EffectiveConcurrency": "One replacement generation per restart invocation with one to three processes. Restart invocations remain un-debounced as before; intentional old-process exits are rejected by token. Genuine subsequent crashes can now initiate up to four policy-controlled automatic retries.",
+        "CacheBehavior": "Fresh server generations have cold project state while client configuration/version state and OS caches persist. Manual restart resets crash history; non-user restarts do not. No new cache or retained live-process owner is introduced.",
+        "MechanismConfidence": "High: token filtering and isRestarting reset establish the new generation ownership, with existing sibling kill and protocol queues preserved.",
+        "MagnitudeUncertainty": "Replacement startup cost depends on project size; accidental new-generation crash frequency is unknown.",
+        "Verdict": "No actionable performance regression. Additional work only restores intended, explicitly bounded crash recovery; healthy startup and deliberate restart cost are unchanged."
+      },
+      {
+        "Scenario": "User sees a crash warning or terminal stop error, opens memory settings, and changes service configuration to recover.",
+        "CriticalPath": "Crash notifications are asynchronous and do not block replacement startup. Configure Memory Limit opens Settings only after selection. An effective configuration change while stopped resets crash history and starts the service; project reload then gates semantic readiness.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostMessageService.ts:showMessage; extensions/typescript-language-features/src/typescriptServiceClient.ts:serviceExited",
+            "Operation": "Forward localized crash notification and up to two action items to the workbench.",
+            "Cardinality": "At most one notification per crash, with overlapping warnings suppressed and a final error always allowed. At most five crash events per stopped recovery cycle.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Existing warning/error calls were already IPC, but memory-related crashes and Copilot-only terminal stops could be silent. The diff adds bounded, actionable notifications to those cases.",
+            "CriticalPathEffect": "Not awaited by serviceExited; only a user's later action waits for notification selection."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/typescript-language-features/src/typescriptServiceClient.ts:configureMemoryItem callback; src/vs/workbench/api/common/extHostCommands.ts:executeCommand",
+            "Operation": "Execute workbench.action.openSettings with a constant memory-setting filter.",
+            "Cardinality": "One command invocation per selected Configure Memory Limit action, not per crash or per workspace item.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No memory-settings action existed in the crash prompt.",
+            "CriticalPathEffect": "Only on the user-requested Settings path; no automatic service-start dependency."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "extensions/typescript-language-features/src/typescriptServiceClient.ts:onDidChangeConfiguration/restartTsServer(true); tsServer/spawner.ts:spawn",
+            "Operation": "Restart a stopped service after an effective service configuration change.",
+            "Cardinality": "One generation with one to three child processes per effective change. Unrelated configuration changes compare equal and do not trigger this branch.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "A stopped service did not automatically recover from configuration changes; users needed an explicit Restart TS Server action.",
+            "CriticalPathEffect": "Intentional recovery reload gates service availability."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "extensions/typescript-language-features/src/tsServer/serverProcess.electron.ts:fork; tsServer/versionProvider.electron.ts:getTypeScriptVersion; tsServer/logDirectoryProvider.electron.ts:getNewLogDirectory",
+            "Operation": "Existing startup executable/version checks and optional logging/tracing directory creation during recovery.",
+            "Cardinality": "Same checks per process and version candidates as any existing explicit restart; no file-by-file recovery loop.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Configuration changes while stopped did not launch; the same operations occurred after an explicit Restart TS Server command.",
+            "CriticalPathEffect": "Synchronous launch preparation moved onto the intentional configuration-recovery path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/typescript-language-features/src/typescriptServiceClient.ts:serviceStarted; tsServer/bufferSyncSupport.ts:BufferSynchronizer.flush",
+            "Operation": "Replay configurations and grouped document contents after configuration recovery.",
+            "Cardinality": "Same server-set broadcast and grouped payloads as an explicit restart; bytes scale with synchronized document text.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Replay occurred only after an explicit restart while stopped, not automatically after a configuration change.",
+            "CriticalPathEffect": "Required ordered synchronization before semantic readiness."
+          }
+        ],
+        "ScalingInput": "User crash cycles and effective service configuration changes; bounded crash history; project and synchronized document size during intentional recovery.",
+        "EffectiveConcurrency": "Warnings are suppressed while an earlier prompt is unresolved; the terminal error intentionally bypasses that suppression. Settings commands are user-triggered. One recovery generation starts per effective configuration change, with existing version/node callbacks unchanged.",
+        "CacheBehavior": "Crash history is reset on stopped-service recovery. No retry cache is defeated. Warning deduplication remains; terminal error is intentionally independent. Server-side model state is cold on recovery as on explicit restart.",
+        "MechanismConfidence": "High: notification IPC, lack of an await before restart, user-action callback, full service-configuration equality and recovery reset are directly inspected.",
+        "MagnitudeUncertainty": "Settings rendering and project reload duration depend on workbench state and project size; no measured durations are asserted.",
+        "Verdict": "No regression meeting reporting criteria. New boundaries are bounded notification work or explicitly requested recovery; no automatic settings launch, collection fan-out or critical-path prompt await is introduced."
+      },
+      {
+        "Scenario": "Browser-hosted JS/TS service startup, worker error and manual restart.",
+        "CriticalPath": "Browser process factory creates workers and message channels. Worker onExit handlers are registered but never invoked, so the changed unexpected-exit crash policy and stopped-service configuration recovery are not reached through browser exits.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other",
+            "Location": "extensions/typescript-language-features/src/tsServer/serverProcess.browser.ts:WorkerServerProcess constructor/kill",
+            "Operation": "Create or terminate TS worker, MessageChannels and filesystem/watch services.",
+            "Cardinality": "Existing configured worker count per startup/manual restart; no changed crash-loop worker creation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same worker construction and termination; onExit was already unimplemented.",
+            "CriticalPathEffect": "Worker initialization gates browser service readiness."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/typescript-language-features/src/tsServer/serverProcess.browser.ts:write/WorkerServerProcess constructor",
+            "Operation": "Post launch arguments and protocol requests to workers and connect filesystem/watch services.",
+            "Cardinality": "One initialization transfer per worker plus existing batched protocol traffic; not affected by new exit policy.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same messages and service connections; worker resource access and optional type acquisition remain unchanged.",
+            "CriticalPathEffect": "Initialization and document replay precede worker responses."
+          }
+        ],
+        "ScalingInput": "Configured worker topology, synchronized document bytes and browser workspace resources; no added multiplicity.",
+        "EffectiveConcurrency": "Existing worker topology remains one to three workers depending on capabilities/configuration. Manual restart terminates old workers and channels before creating replacements.",
+        "CacheBehavior": "Worker caches reset on manual restart as before. New crash tracker is unused on browser exit paths. Browser filesystem/type-acquisition caching is untouched.",
+        "MechanismConfidence": "High: browser onExit explicitly states it is not implemented and never fires its handlers.",
+        "MagnitudeUncertainty": "Browser worker initialization and resource latency are not measured; external TypeScript project internals are outside the changed repository code.",
+        "Verdict": "No introduced browser performance regression; the new crash policy does not run on worker exits."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all three changed files and every diff page. Traced crash/restart ownership, process topology, synchronous launch checks, batched model serialization, request ordering, notification IPC, configuration recovery and browser boundaries. No high-confidence diff-introduced performance findings qualify. Recorded the concrete slow-crash-loop performance fix with blame provenance. Static review only; no runtime profiling or supplied benchmark claims were independently verified."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-11-28T21:21:59.604714903Z",
+    "CompletedAt": "2026-11-28T21:29:34.392142838Z",
+    "WallClockMilliseconds": 454787,
+    "ModelCalls": 10,
+    "InputTokens": 414324,
+    "OutputTokens": 6954,
+    "TotalTokens": 421278,
+    "ReasoningTokens": 2108,
+    "CacheReadTokens": 348131,
+    "CacheWriteTokens": 66163,
+    "APIDurationMilliseconds": 134614,
+    "ToolCalls": 35,
+    "NanoAIUnits": 26982060000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 348131,
+      "cache_write": 66163,
+      "input": 30,
+      "output": 6954
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

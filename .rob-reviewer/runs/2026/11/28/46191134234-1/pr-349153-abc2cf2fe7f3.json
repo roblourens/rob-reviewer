@@ -1,0 +1,338 @@
+{
+  "PullRequest": {
+    "Number": 349153,
+    "Title": "agentHost: Improve perf by keeping pre-warmed Copilot sessions usable and initialize their tools before the first send",
+    "Body": "Makes the first message of a new Copilot agent host chat faster when it starts from a pre-warmed session. A pre-warmed session was often thrown away at send time, and when it was used, the runtime still built its tool catalog and reloaded MCP on the first turn.\n\n### Changes3\n\n**Re-warm while composing instead of discarding at send**\n- The editor window syncs the untitled draft's composer (text, model, custom agent) to the draft's default chat as a debounced `chat/draftChanged` (`ProvisionalDraftSync`). It starts from the draft's launch selection, so an untouched draft sends nothing. Clearing the text or going back to the built-in agent is still sent.\n- `AgentHostSessionPrewarmer` follows these changes and calls `warmChat` again with the composer's selection (`IAgentWarmChatSelection`).\n- `CopilotAgent._warmChat` keeps a launch that still matches and restarts its 5-minute lifetime. It replaces a launch made with another model or agent, one whose workspace trust changed, or one whose draft-scoped customizations changed (in-memory state only, so composing never waits on a sync). It also launches again after expiry or teardown, but not after `warmFailed`.\n- Before, a model picked or changed after the draft was created made the first send discard the warm launch (`modelSelected` / `modelChanged`) and start cold. Now that send uses the re-warmed launch.\n- The draft's backend session is still never recreated on a model change, so session-scoped choices such as a disabled MCP server are kept.\n\n**Initialize tools while pre-warming**\n- `CopilotAgentSession.warmUp` replaces `startMcpServers`. It runs `session.mcp.list()`, waits for the launch-time Connector reconciliation, and then calls `session.tools.initializeAndValidate()`. The runtime caches the tool catalog (including cloud memory preparation) before the user sends, and the first turn reuses it.\n- Warm-up runs outside the chat queue. It stops before initializing tools when the launch is claimed, discarded or torn down (`warmUpToken`), or when a turn has started.\n\n**Correctness**\n- `ChatDraftContribution` doesn't persist drafts of idle provisional sessions, like `ChatConfigContribution`. These sessions have no database before their first send and are never restored, so composing no longer creates `session.db` for a draft.\n- `_warmChat` checks again for shutdown after each await, so a launch that finishes during shutdown doesn't leak its expiry timer.\n\n### Measurements\n\nLocal Windows runs of a development build, `main` at `53fa24195c2` against this change, with the same signed-in profile and settings (`chat.agentHost.experimental.prewarmSessions: true`, OTel file export). These are real model requests in the vscode repository with a one-word prompt, interleaved scenarios, and medians in ms. The phases come from the Copilot runtime's `session.first_turn` / `session.timing.*` spans and the Agent Host `turn_timing` span. Each scenario opens a new chat, waits 30 s so the draft is pre-warmed, then sends.\n\n**New chat, model unchanged (pre-warmed session used in both builds, n=3)**\n\n| Runtime phase | `main` | This PR |\n|---|---:|---:|\n| `tool_descriptors` | 924 | 12 (−99%) |\n| `mcp_initialization` | 371 | 0 |\n| `turn_preparation` | 1,293 | 87 (−93%) |\n| Send → first model request | 1,517 | 463 (−69%) |\n\n**New chat, model changed in the picker before sending (n=3)**\n\n| | `main` | This PR |\n|---|---:|---:|\n| Pre-warmed session at send | discarded (`modelChanged`), 3/3 | re-warmed and used, 3/3 |\n| Cold launch on the send path (create + finalize + refresh) | 1,526 | 7 |\n| Send → first model request | 1,969 | 582 (−70%) |\n\nSend → first model request is the provider dispatch plus the runtime's `firstModelCallStartOffsetMs`. It doesn't include the turn-start checkpoint, which #349064 moves off the send path. In these runs the checkpoint also varied with the repository's uncommitted state, which differed between the two builds. The model's own time to first token (1–8 s here) dominates end-to-end time to first progress and varied too much at this sample size to compare.\n\n### Testing\n- `pnpm run typecheck-client`: passed.\n- `node build/oxlint.ts \u003cchanged files\u003e`: passed.\n- `scripts\\test.bat --run src/vs/platform/agentHost/test/node/copilotAgent.test.ts --run src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts --run src/vs/platform/agentHost/test/node/agentService.test.ts --run src/vs/platform/agentHost/test/node/chatContributions.test.ts --run src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostUntitledProvisionalSessionService.test.ts`: 4,585 passing, 16 pending.\n- New tests cover:\n  - re-warming with another model, and extending a matching launch;\n  - initializing tools after MCP listing, and stopping warm-up when the session is claimed mid-start;\n  - composer sync (an untouched draft sends nothing, and clearing the text is still sent);\n  - not persisting drafts of idle provisional sessions.\n- Live: both builds were driven through the scenarios above with Playwright, and the agent host log was checked for the expected `[warm]` discard, re-warm and claim sequence.",
+    "URL": "https://github.com/microsoft/vscode/pull/349153",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "vijayupadya",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "00ae1a7fa055ef59626d753860a1fd56b529c3ff",
+    "HeadRef": "uniform-tyrannosaurus",
+    "HeadSHA": "abc2cf2fe7f392df1c25075992cd9213eafebfe3",
+    "CreatedAt": "2026-11-18T21:02:31Z",
+    "UpdatedAt": "2026-11-19T00:18:47Z",
+    "MergedAt": "2026-11-19T00:18:45Z",
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-6C1AC5AFF505",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts",
+      "Side": "RIGHT",
+      "Line": 8298,
+      "Severity": "low",
+      "Confidence": 0.97,
+      "ConfidenceRationale": "The text-inclusive 500 ms debounce reaches this added call even when model, agent and trust match. The traced refresh performs uncached storage and MCP reads. The in-flight guard bounds concurrency, not repeated completed checks. Inventory size and typing pauses affect magnitude, not the existence of the extra work.",
+      "PerformanceCategory": "ipc",
+      "MechanismFamily": "repeated-work",
+      "PerformanceResource": "MCP-configuration stdio RPCs, filesystem stat calls, response objects and reconstructed customization snapshots",
+      "PerformanceScaling": "N distinct text edits separated by the 500 ms debounce cause N full checks when checks complete between edits: one storage stat and one whole MCP-configuration RPC each, plus collection-wide snapshot reconstruction. Slow checks suppress overlapping checks; this is not per-server RPC fan-out.",
+      "PerformanceOutcome": "Additional runtime/filesystem traffic and CPU/GC pressure while composing, scaling with debounce-separated edits and customization inventory size",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Warming was requested once at draft creation. An existing early launch returned true without validation; refresh checks occurred at actual operation/first-send boundaries, not on text edits.",
+      "ChangedBehavior": "Every matching warm launch now starts a full customization refresh check, including text-only keepalives. Completed checks are not reused.",
+      "CausalDiffEvidence": "Added line 8298 invokes _checkEarlyLaunchCustomizations after existing.extend() on the unchanged-selection branch. New ProvisionalDraftSync publishes changed text after 500 ms, and the prewarmer queues _rewarm for each draft message without distinguishing text from configuration changes.",
+      "Title": "Decouple full customization validation from text-only keepalives",
+      "Impact": "With prewarming enabled, composing a long prompt in a trusted idle draft repeatedly adds background IPC/I/O and allocation load to the agent host and shared runtime even when launch configuration is unchanged. The check does not directly hold the send queue.",
+      "Evidence": "ProvisionalDraftSync._publish (agentHostUntitledProvisionalSessionService.ts:329-336) compares the whole Message including text; AgentHostSessionPrewarmer.ts:160-163 forwards each change. copilotAgent.ts:8372-8394 guards only in-flight checks. _sessionRefreshReasonWithAnchor:8877-8888 invokes _readStoredWorkingDirectory and _disabledRootMcpServers in warmChat mode. The former reaches tryOpenDatabase, which always calls fileService.stat (sessionDataService.ts:132-146), even for a missing provisional database. The latter always calls client.rpc.mcp.config.list (copilotAgent.ts:11338-11346,2181-2184). currentSnapshot reconstructs customization maps and clones MCP configuration. Enablement loads and anchor discovery are cached; these stat/RPC calls are not.",
+      "Recommendation": "Keep text-only TTL extensions cheap. Trigger/coalesce full validation on relevant customization/configuration changes or a separately bounded background refresh cadence, retaining authoritative first-send validation without duplicating SDK-owned configuration."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "cache-lifecycle",
+      "missing-coalescing",
+      "eager-work",
+      "cleanup-lifecycle",
+      "serialization-allocation",
+      "boundary-fanout",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Open an untouched trusted provisional chat with prewarming enabled",
+        "CriticalPath": "Draft creation and active-client/customization/trust gates precede warming. SDK creation runs in the chat queue; MCP listing and tool initialization run outside it. Typing does not await tool warm-up. The first send may wait for unfinished SDK creation or launch-time Connector reconciliation, as it already did before this diff.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_startClientWithConfigRetry / RuntimeConnection.forSpawnedStdio",
+            "Operation": "Start or reuse the Copilot runtime process",
+            "Cardinality": "The shared client is reused across ordinary chats; warming follows draft creation, which already started the client. Scoped clients follow their existing ownership rules. No new runtime download is initiated by warming.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Draft creation acquired the same runtime client before the initial prewarm.",
+            "CriticalPathEffect": "Client acquisition precedes SDK session creation; unchanged placement."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_launchProvisional; copilotSessionLauncher.ts:_createSession/_finalizeSession",
+            "Operation": "Create one SDK session, enumerate/select agents, apply launch configuration, and read plugin/MCP inventories",
+            "Cardinality": "One SDK launch per draft initially. Customization scans are shared by refcounted ordered anchor sets within the owning session; repeated acquisitions do not create per-folder duplicate discovery. Launch-related RPCs serve whole inventories.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Initial prewarming already performed this launch and inventory work.",
+            "CriticalPathEffect": "SDK creation/finalization holds the per-chat queue; inventory work precedes the registered warm launch."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotGitProject.ts:resolveGitProject; node/agentHostGitService.ts:getRepositoryRoot; common/agentHostGitService.ts:PrimaryWorktreeRootResolver",
+            "Operation": "Resolve repository root and primary worktree using git rev-parse and worktree list",
+            "Cardinality": "Cold resolution uses one repository-root probe and, for a repository, one grouped worktree listing. Repository-root requests coalesce per directory and cache successful/known non-repository results; primary-worktree mappings share a serialized resolver with a bounded successful-result cache.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The original warm launch already started this project resolution.",
+            "CriticalPathEffect": "Project resolution overlaps launch and is awaited at materialization, not by composer input."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:warmUp",
+            "Operation": "List MCP servers and initialize/validate the tool catalog",
+            "Cardinality": "One MCP list per launch, followed by at most one explicit tool-initialization RPC if the launch is still unclaimed and live. The list serves the session's server collection, not one RPC per server. Runtime-local server processes/remote handshakes depend on configured servers.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Prewarming listed MCP servers but did not explicitly initialize tools. Tool catalog preparation remained on the first-turn path.",
+            "CriticalPathEffect": "Off the chat queue. Initialization waits for both MCP listing and Connector reconciliation, then cached tools can serve the first turn."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts:_finalizeSession; copilotConnectors.ts:reconcileCopilotConnectors",
+            "Operation": "Reconcile Connector catalog and remote MCP handshakes through the runtime",
+            "Cardinality": "When enabled, one launch-time grouped reconciliation: capabilities, account, and reconcile RPCs, with a status fallback on failure. Reconcile covers the entire Connector collection rather than one host RPC per server.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same launch-time Connector reconciliation existed; only warm tool initialization now waits for it.",
+            "CriticalPathEffect": "Already asynchronous after launch; warmUp now orders tool initialization after it. The send already waited for pending reconciliation through updateClientTools."
+          }
+        ],
+        "ScalingInput": "Number of simultaneously active eligible drafts, ordered workspace roots per owning session, and configured MCP/Connector servers. Untouched composer state produces zero new draft actions.",
+        "EffectiveConcurrency": "Per-chat queue serializes SDK launch; different drafts can warm independently. Extension launch admission is root ownership tracking, not a concurrency limiter. MCP listing and Connector waiting run concurrently via Promise.all; tool initialization follows both.",
+        "CacheBehavior": "Untouched text/model/default-agent state matches the launch baseline and dispatches nothing. Runtime clients, customization anchors, enablement loads, and successful Git resolutions are reused. Tool warm-up adds a runtime-cached catalog; exact internal invalidation and cloud-memory request counts are unavailable.",
+        "MechanismConfidence": "High confidence in launch ordering, grouped boundaries, and off-queue warmUp placement; internal SDK network multiplicity is not asserted.",
+        "MagnitudeUncertainty": "SDK tool preparation internals and network durations are outside the repository snapshot. No measured timings are inferred from the PR description.",
+        "Verdict": "The eager tool preparation is the intended prewarming tradeoff, with cancellation/turn/disposal checks before initiation. No separate high-confidence regression is established for untouched drafts."
+      },
+      {
+        "Scenario": "Compose text without changing model, agent, trust, or customization configuration",
+        "CriticalPath": "Input schedules a 500 ms debounce. Publishing does not wait for host work. The host briefly queues the warm request; matching selection extends the timer and starts customization validation outside the chat queue. Validation is background work rather than a direct send prerequisite.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostUntitledProvisionalSessionService.ts:ProvisionalDraftSync._publish; platform/agentHost/browser/agentHostProtocolClient.ts:dispatchAction",
+            "Operation": "Publish the entire composer Message as chat/draftChanged to the host",
+            "Cardinality": "One action per distinct debounced composer value; no action for the untouched initial state. Full text is included, so transferred bytes scale with current prompt length times published versions.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "This provisional service did not sync the untitled composer's text to the backend.",
+            "CriticalPathEffect": "Asynchronous notification; local equality and dispatch run on publication, not on every keystroke."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_sessionRefreshReasonWithAnchor/_readStoredWorkingDirectory; sessionDataService.ts:tryOpenDatabase",
+            "Operation": "Stat the draft's session.db to probe its stored working directory",
+            "Cardinality": "One stat per settled background check, including repeated negative probes for the normally nonexistent provisional database. A positive result additionally acquires a database reference and reads one metadata key.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same helper was used at actual operations/first-send boundaries, not on text-only keepalives.",
+            "CriticalPathEffect": "Background; no direct wait in the composer or send queue."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_disabledRootMcpServers/_readUserMcpServers",
+            "Operation": "Read the full user MCP configuration through client.rpc.mcp.config.list",
+            "Cardinality": "One whole-configuration RPC per completed background check when observed customizations are settled. No per-server fan-out. If checks complete between N debounce-separated edits, there are N additional RPCs.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The configuration read occurred during launch and operation validation, not after prompt-text edits.",
+            "CriticalPathEffect": "Outside the chat queue, but consumes the shared runtime connection and response processing."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:ActiveClient.currentSnapshot/SessionPluginController._appliedCustomizations/_currentMcpServers",
+            "Operation": "Reconstruct customization maps/snapshot and clone configured MCP definitions for comparison",
+            "Cardinality": "One collection-wide reconstruction per background check. Work scales with resolved customizations, plugin contributions, and MCP definitions, not with a new filesystem discovery per customization.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These snapshots were constructed for actual launch/operation boundaries; text edits did not request them.",
+            "CriticalPathEffect": "Background host CPU/allocation work, with synchronous snapshot construction inside the refresh operation."
+          }
+        ],
+        "ScalingInput": "Distinct composer edits separated by at least 500 ms, current prompt length, and full customization/MCP inventory size. Slow checks reduce effective check count through the in-flight guard.",
+        "EffectiveConcurrency": "Per-draft Throttler allows one warm request and one latest waiting request. Warm requests return before background validation finishes. customizationCheckRunning allows one validation per live launch, suppressing overlap but not successive completed checks. Independent drafts are not globally limited.",
+        "CacheBehavior": "Enablement initializeSession returns its cached promise; anchor realpaths and discovery are reused; warmChat uses observed customization state instead of rescanning. Completed background checks are not cached, storage misses are not negatively cached, and mcp.config.list is unconditionally reissued.",
+        "MechanismConfidence": "Very high: changed call, text-inclusive debounce/equality, prewarmer forwarding, uncached stat/RPC, and in-flight-only coalescing are directly traced.",
+        "MagnitudeUncertainty": "Prompt size, inventory size, typing cadence, and duration of the local RPC/stat vary. No direct send stall or measured frame drop is claimed; severity is low because work is background.",
+        "Verdict": "One accepted low-severity repeated-work finding at copilotAgent.ts:8298. Keepalive text changes now repeatedly cross storage/runtime boundaries even with unchanged launch configuration."
+      },
+      {
+        "Scenario": "Change the model/custom agent or draft-scoped customization while composing",
+        "CriticalPath": "A debounced selection reaches the host. Mismatched model/agent/trust is detected in memory; replacement destroys/deletes the old SDK session and launches a new one in the chat queue. Background customization validation queues a replacement only while the old launch remains unclaimed. A send during an already-started replacement waits for that launch.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_discardEarlyLaunch/_destroyLiveSession/_deleteSdkSession/_launchProvisional",
+            "Operation": "Disconnect/delete the stale SDK session and create/finalize a replacement",
+            "Cardinality": "One replacement per effective settled selection/configuration change that invalidates a live warm launch. Pending composer warm requests coalesce to the latest selection; unchanged text does not independently relaunch a matching session.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The stale warm launch was normally discarded and replaced at first send. Selection edits alone did not launch replacements.",
+            "CriticalPathEffect": "Replacement holds the chat queue, but when completed before send it removes the corresponding cold launch from the send path."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_launchProvisional/_acquireExtensionLaunchAdmission; SessionPluginController.getAppliedCustomizations",
+            "Operation": "Reacquire customization roots, resolve extension admission roots, and refresh launch inventories",
+            "Cardinality": "Per replacement launch. Existing ordered anchors and resolved anchor paths are reused; extension admission still calls realpath per launch root. No claimed per-prompt filesystem rescan for matching keepalives.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Equivalent replacement preparation ran on first send after a mismatch rather than while composing.",
+            "CriticalPathEffect": "Launch preparation precedes replacement registration."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:warmUp; copilotSessionLauncher.ts:_finalizeSession",
+            "Operation": "Restart session-scoped MCP preparation and grouped Connector reconciliation for the replacement, then initialize tools",
+            "Cardinality": "One warm-up and optional grouped Connector reconciliation per effective replacement launch. Existing process/package caches may survive SDK session replacement; session tool catalog is new.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Replacement preparation occurred after first-send discard; explicit tool preinitialization did not exist.",
+            "CriticalPathEffect": "MCP/tool warm-up is outside the queue after replacement creation. Connector completion precedes tool initialization and may still be awaited by an early send."
+          }
+        ],
+        "ScalingInput": "Effective settled model/agent/configuration changes, not raw keystrokes or MCP server count. A launch after expiry/release is another cold warm launch; warmFailed prevents edit-driven retry loops.",
+        "EffectiveConcurrency": "Per-draft warm throttling and per-chat sequencing serialize replacement work. Background customization checks have an in-flight guard and identity/cancellation checks before queued teardown. In-flight SDK creation cannot be aborted; warm-up cancellation prevents later tool initialization.",
+        "CacheBehavior": "Matching launches are retained and their five-minute lifetime extended. Model-option-only changes stay live when supported, otherwise replace. Backend session identity and cached session enablement remain, preserving customization choices. First send still validates authoritative configuration.",
+        "MechanismConfidence": "High for before/after critical-path movement and grouped replacement cardinality.",
+        "MagnitudeUncertainty": "How often users switch selections repeatedly and the replacement's duration vary. The scheduling tradeoff is intentional, and no additional unjustified replacement loop was proven.",
+        "Verdict": "Selection rewarming fixes the existing cold-launch penalty at send; no additional reportable regression beyond the text-only validation finding. Internal regression-fix reporting was attempted with blame provenance but its tool returned execution errors."
+      },
+      {
+        "Scenario": "Send the first message, either reusing a folder launch or switching to worktree isolation",
+        "CriticalPath": "The send stops draft tracking, selects its model/agent, and materializes the reservation. A matching folder launch passes first-send validation and configuration updates, then persists metadata and uses its ready SDK session. A worktree launch must instead create the worktree, discard the folder launch, and initialize a session in the new directory. The model request cannot start until materialization/turn preparation completes.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_takeEarlyLaunch/_earlyLaunchStaleReason/_readStoredWorkingDirectory",
+            "Operation": "Read existing storage/configuration to validate the warm launch before claiming it",
+            "Cardinality": "One authoritative first-send validation for the claimed launch, with the same whole-config RPC and storage probe traced above. This is not removed by background checks.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "First send already validated the early launch against stored directory, snapshots and launch-fixed configuration.",
+            "CriticalPathEffect": "On the first-send path, unchanged by the added background checks."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:updateClientTools; copilotAgent.ts:_takeEarlyLaunch",
+            "Operation": "Await Connector reconciliation and update runtime client tools only if the tool set changed",
+            "Cardinality": "Unchanged tools return without a replacement RPC after the Connector wait. Changed tools issue the existing serialized replacement operation. Matching sends do not create another SDK session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same Connector ordering and equality-based tool update existed before claim.",
+            "CriticalPathEffect": "Required before claim. Warm-up does not introduce a new unconditional tools replacement."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_completeProvisionalMaterialization/_storeSessionMetadata",
+            "Operation": "Persist the materialized session's metadata and agent selection; announce it",
+            "Cardinality": "Once on first materialization, not once per composer edit. Baseline checkpoint capture remains background.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Cold or warm materialization already performed the same persistence.",
+            "CriticalPathEffect": "Metadata and the launch's project result are awaited before materialization completes."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:addWorktree; copilotAgent.ts:_takeEarlyLaunch/_launchProvisional",
+            "Operation": "Create the selected worktree and replace the folder SDK launch with one in that directory",
+            "Cardinality": "One worktree creation and one replacement launch for a worktree first send. Git project roots/worktree mappings use existing caches/coalescing rather than per-file probes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Worktree sends already discarded folder prewarming and launched cold in the created worktree; this PR additionally may have prepared unused tools in the folder session.",
+            "CriticalPathEffect": "Worktree creation and new launch remain necessary on the send path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:warmUp and first-turn SDK send",
+            "Operation": "Reuse the initialized tool catalog or let first-turn preparation initialize it when warm-up was cancelled/invalidated",
+            "Cardinality": "One explicit background tool initialization per still-unclaimed launch. If claimed during MCP startup, the cancellation guard skips it. Internal SDK initialization coalescing after an already-issued RPC is not visible here.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The tool catalog was not explicitly prepared during prewarming.",
+            "CriticalPathEffect": "Intended to remove cached tool preparation from the first-turn critical path; the host does not explicitly await warmUp."
+          }
+        ],
+        "ScalingInput": "First sends per draft, tool-set size, workspace roots and worktree creation cost. Folder and worktree scenarios are kept separate; no per-server first-send restart is inferred.",
+        "EffectiveConcurrency": "Per-chat queue serializes claim/materialization. Client-tool replacements serialize internally. Project lookup overlaps launch; checkpoint baseline capture is fire-and-forget. WarmUp is outside this queue and cancellation prevents unissued initialization after claim.",
+        "CacheBehavior": "Folder sends reuse valid SDK/session tool state; model options apply live where supported. First-send checks can invalidate that state. Worktree sends cannot reuse the old SDK working directory; package/client caches may survive. Full first-send validation remains authoritative.",
+        "MechanismConfidence": "High for matching claim, worktree discard, tool equality guard, and existing persistence/Connector waits.",
+        "MagnitudeUncertainty": "Model/runtime/network durations and actual tool-cache invalidation costs are unavailable. Unused worktree tool prewarming is an intentional existing folder-prewarm tradeoff, not independently proven pathological.",
+        "Verdict": "No newly introduced first-send regression proven. The selection change mainly moves necessary replacement work earlier and adds cached tool preparation."
+      },
+      {
+        "Scenario": "Clear text, hand off the draft, leave it idle, dispose it, or disable prewarming",
+        "CriticalPath": "Clearing text still publishes a Message and can extend a matching launch. Handoff cancels the composer debounce and clears a previously dispatched backend draft. First-turn start removes prewarmer tracking. Expiry or explicit disposal queues teardown; these operations are not ordinary input prerequisites.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/chatContributions/chatDraft/chatDraftContribution.ts:onDidApplyClientAction; agentHostChatRowStore.ts:_writeIn",
+            "Operation": "Persist draft changes only after the session is no longer idle provisional",
+            "Cardinality": "Zero draft database writes while idle provisional. Handoff after materialization can issue one draft removal; real-chat draft persistence follows existing ownership/mirroring rules.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "ChatDraftContribution persisted accepted draft actions without the idle-provisional exclusion; this service previously did not produce those provisional composer actions.",
+            "CriticalPathEffect": "Draft persistence remains asynchronous and does not hold the composer. The new guard avoids creating session.db for unsent provisional drafts."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_expireEarlyLaunch/_discardEarlyLaunch; copilotAgentSession.ts:destroySession",
+            "Operation": "Disconnect/delete an unclaimed SDK session and stop its session-owned resources",
+            "Cardinality": "Once for the currently owned launch after five minutes without composition, or on disposal/replacement. Expiry generation prevents an older queued expiry from deleting a newly extended launch.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The launch expired after five minutes regardless of composition and disposal already disconnected/deleted it.",
+            "CriticalPathEffect": "Teardown runs on the chat queue; ordinary abandoned-draft cleanup is not on an active send path unless already queued."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostUntitledProvisionalSessionService.ts:ProvisionalDraftSync.handOff",
+            "Operation": "Clear the previously published composer draft and dispose its extra session subscription/autorun",
+            "Cardinality": "At most one clear action for a reused backend that previously dispatched a draft. Untouched drafts emit no clear. Replacement/retirement disposes old sync ownership.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No provisional composer draft was published by this service, so no handoff clear was needed.",
+            "CriticalPathEffect": "Synchronous handoff dispatch plus disposal; no awaited storage operation."
+          }
+        ],
+        "ScalingInput": "Owned draft lifetimes and debounced activity; retained launch count is one per eligible live draft, not one per text edit. Disabled/untrusted/pending gates prevent new warm work, and failed warm launches are not retried on each edit.",
+        "EffectiveConcurrency": "Disposal/expiry serialize with chat operations; generation and live-launch identity checks reject stale expiry. Background work tokens cancel on claim/discard/teardown; already-issued SDK calls cannot necessarily be aborted. Per-draft throttlers and subscriptions are disposed on ownership end.",
+        "CacheBehavior": "Activity renews a single timer/launch; expired or released state can rewarm on subsequent edits. warmFailed is a negative retry guard. Entry replacement, retirement and handoff dispose sync resources. Idle drafts retain composer state in memory without durable database creation.",
+        "MechanismConfidence": "High for timer renewal, cleanup ownership, gate behavior, and provisional persistence exclusion.",
+        "MagnitudeUncertainty": "Retention duration intentionally grows while a user actively composes; no lost ownership or unbounded accumulation across completed drafts was established.",
+        "Verdict": "No separate cleanup/retention regression proven. Continued composition deliberately keeps one launch alive; the repeated validation cost is covered by the accepted finding."
+      }
+    ],
+    "Summary": "Completed the single performance-review pass over all 10 changed files and all diff pages against base 00ae1a7fa055ef59626d753860a1fd56b529c3ff. One high-confidence, low-severity introduced repeated-work finding was accepted. Reviewed launch/claim/expiry/disposal ownership, debounce/throttling, in-memory versus authoritative refresh, grouped MCP/Connector boundaries, cached Git/anchor/enablement work, first-send/worktree behavior, and provisional draft storage. Internal regression-fix submission using base-line blame failed on both attempts; no fix signal was confirmed persisted. Static review only; SDK internal network/cache behavior is a limitation."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-11-28T21:33:33.980093869Z",
+    "CompletedAt": "2026-11-28T21:41:27.475709575Z",
+    "WallClockMilliseconds": 473495,
+    "ModelCalls": 20,
+    "InputTokens": 1827455,
+    "OutputTokens": 16266,
+    "TotalTokens": 1843721,
+    "ReasoningTokens": 4566,
+    "CacheReadTokens": 1684976,
+    "CacheWriteTokens": 142419,
+    "APIDurationMilliseconds": 291380,
+    "ToolCalls": 92,
+    "NanoAIUnits": 68732510000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1684976,
+      "cache_write": 142419,
+      "input": 60,
+      "output": 16266
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
