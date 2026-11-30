@@ -1,0 +1,179 @@
+{
+  "PullRequest": {
+    "Number": 350937,
+    "Title": "Line operations: keep other cursors in place after Delete All Left and Right",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nWith several cursors, Delete All Left (Cmd+Backspace on macOS) and Delete All Right put the other cursors in the wrong place when one of the deletions joins lines. For example, with the lines `hello`, `there`, `world`, `again`, `more` and cursors at the start of `there` and after `ag`, Delete All Left gives the right text but leaves the second cursor in `more` instead of at the start of `ain`. Delete All Right never moved the following cursors up at all, because its `offset` was never incremented. The next thing you type then goes to the wrong place.\n\nThis PR computes the cursor positions after the deletions in one helper used by both commands, which tracks the deleted lines and the columns that shift on a joined line.\n\n## How to test\n\n| Command | Result |\n|---|---|\n| `./scripts/test.sh --run src/vs/editor/contrib/linesOperations/test/browser/linesOperations.test.ts` | passes; the new test fails without the fix (one test per command) |\n| `./scripts/test.sh --workers 4`, with all the fixes of this batch applied | passed, except `chatListWidget.test.ts` and `requestService.test.ts`, which also fail on `main` on my machine |\n| `node_modules/.bin/tsc --project ./src/tsconfig.json --noEmit --skipLibCheck` and `node_modules/.bin/oxlint` on the changed files | no errors |\n",
+    "URL": "https://github.com/microsoft/vscode/pull/350937",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "federicobrancasi",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "6d819674258f6de6e5c918cc58e8ebc1664e91df",
+    "HeadRef": "fbrancasi/delete-all-left-right-multi-cursor",
+    "HeadSHA": "1de2f2d8ae5289cc16817b9a858ebdbe52e17b66",
+    "CreatedAt": "2026-11-29T01:45:58Z",
+    "UpdatedAt": "2026-11-29T02:09:22Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "synchronous-ui-work",
+      "serialization-allocation",
+      "boundary-fanout",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Delete All Left with one or many cursors, including mixed prefix deletions, multiline selections, and line joins.",
+        "CriticalPath": "The UI thread sorts selections, merges touching/overlapping deletion ranges, computes final selections, applies one batched model edit, and closes the undo entry. The new position helper runs synchronously before executeEdits; it performs only arithmetic and one temporary Position allocation per effective range.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/editor/common/model/editStack.ts: EditStack.pushStackElement / SingleModelEditStackData.serialize",
+            "Operation": "Close the undo entry and encode text changes and before/after selections into an ArrayBuffer.",
+            "Cardinality": "Two existing undo-stop requests per command; each closes an entry only if not already serialized. Encoding scales with edited text and selection count, not with the temporary Position array.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same undo stops, deletion operations, and selection count were serialized; only final coordinate values change.",
+            "CriticalPathEffect": "Existing synchronous work before the command returns."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadDocuments.ts: ModelTracker content listener; src/vs/workbench/api/browser/mainThreadEditors.ts: handleTextEditorAdded",
+            "Operation": "Send a batched document-change event and changed editor properties to the extension host.",
+            "Cardinality": "One document-change message per nonempty model transaction for a tracked model, containing its changes; property messages follow editor events and delta filtering, not one message per cursor.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same batched edit and property-notification paths ran. The diff corrects selection coordinates without adding an event loop or per-range IPC.",
+            "CriticalPathEffect": "Local event processing and message issuance occur during editing; remote extension-host processing is not awaited."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/editor/common/services/textModelSync/textModelSync.impl.ts: WorkerTextModelSyncClient._beginModelSync content listener",
+            "Operation": "Forward the document change to each already-synchronized worker client.",
+            "Cardinality": "One message per content event per existing synchronized client, with all changes grouped. No message is sent by this listener for an unsynchronized model; the helper does not initiate synchronization.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same change listener forwarded the same deletion transaction. No additional full-model snapshot or worker initialization is introduced.",
+            "CriticalPathEffect": "Message issuance follows the model change; worker completion is not awaited."
+          }
+        ],
+        "ScalingInput": "C input cursors, capped at 10,000 by default (configurable up to 100,000); R effective merged ranges, R \u003c= C. New work is O(R), independent of document length and deleted text size. Existing selection sorting is O(C log C).",
+        "EffectiveConcurrency": "One synchronous command invocation and one model transaction, not parallel work per cursor. Model events are deferred during the transaction. Extension-host and worker messages are issued without awaiting remote completion.",
+        "CacheBehavior": "The helper has no cache or persistent state, and its Position array is not retained in final selections: Selection.fromPositions copies coordinates. Worker synchronization is keyed by document URI, lazy, and normally removed after idle time; none of this changes.",
+        "MechanismConfidence": "High: complete production diff and tests show only a linear coordinate-computation helper replacing coordinate arithmetic. Callers merge ranges and perform one executeEdits call; Selection.fromPositions does not retain Position objects.",
+        "MagnitudeUncertainty": "No runtime profiling was performed. Large cursor counts can increase temporary allocations, but the additional bounded linear pass does not establish a meaningful performance regression over the existing editing work.",
+        "Verdict": "No reportable regression. Corrected cursor placement is a functional fix; extra temporary O(R) arithmetic/allocation is not independently evidence of user-visible degradation."
+      },
+      {
+        "Scenario": "Delete All Right with multiple cursors, including end-of-line joins and later cursors on joined or following lines.",
+        "CriticalPath": "Selection-to-range mapping and sorting, overlap merging, final-position computation, one batched executeEdits call, and undo-stop closure all run synchronously. The helper updates cumulative deleted-line and joined-column offsets without reading text or accessing services.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/editor/common/model/editStack.ts: SingleModelEditStackData.serialize",
+            "Operation": "Serialize the command's undo data when existing undo stops close the entry.",
+            "Cardinality": "The same two undo-stop requests and conditional entry closures as Delete All Left; encoded data scales with text changes and C/R selections.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Before the diff the command serialized the same edit and cursor-state shapes, with incorrect final coordinate values.",
+            "CriticalPathEffect": "Existing synchronous serialization remains on the command path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadDocuments.ts: ModelTracker; src/vs/workbench/api/browser/mainThreadEditors.ts: handleTextEditorAdded",
+            "Operation": "Notify the extension host of document changes and editor-property deltas.",
+            "Cardinality": "A grouped content event for the nonempty transaction and delta-filtered editor-property notifications; no per-cursor boundary fan-out.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The transaction and notification paths already existed. Correct coordinates do not introduce a new expensive boundary or increase calls to one per range.",
+            "CriticalPathEffect": "Remote processing is not awaited; existing local event handling remains synchronous."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/editor/common/services/textModelSync/textModelSync.impl.ts: WorkerTextModelSyncClient._beginModelSync",
+            "Operation": "Forward the transaction to existing worker mirror models.",
+            "Cardinality": "One change message per subscribed synchronized worker client, regardless of cursor count; payload contains grouped changes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical edit ranges and text changes were already forwarded. The helper neither synchronizes cold models nor changes mirror-model lifecycle.",
+            "CriticalPathEffect": "No worker response is awaited by the delete command."
+          }
+        ],
+        "ScalingInput": "R merged non-touching ranges from C cursors; R \u003c= C under the same cursor limit. One helper iteration and one final-selection iteration per R, with no nested scan or document-wide copy.",
+        "EffectiveConcurrency": "Serialized synchronous UI-thread computation and one model edit. Existing extension-host and worker notifications are grouped by model transaction, not launched per effective range.",
+        "CacheBehavior": "No cache is added or invalidated. Temporary positions die after selection construction. Existing document tracking and URI-keyed worker synchronization have unchanged cold/warm behavior.",
+        "MechanismConfidence": "High: the removed offset variable was never updated, and the new helper only computes coordinates. The changed call sites still construct the same number of selections and reuse the unchanged batched editing path.",
+        "MagnitudeUncertainty": "Allocation and arithmetic duration at unusually high cursor counts is unmeasured. There is no observed or strongly evidenced latency, retention, or boundary-count regression.",
+        "Verdict": "No reportable performance regression; the change fixes cursor positioning rather than a performance mechanism."
+      },
+      {
+        "Scenario": "Repeated multi-cursor deletion followed by undo/redo in an already-open document.",
+        "CriticalPath": "Each deletion executes the linear helper once, then the existing model transaction and undo serialization. Undo/redo deserializes stored selections and applies inverse/forward edits; it does not rerun the new helper.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/editor/common/model/editStack.ts: SingleModelEditStackElement.close / undo / redo",
+            "Operation": "Encode undo entries and decode them when replaying edits.",
+            "Cardinality": "Existing entry closure per edit and deserialization per undo/redo; data size scales with stored changes and selections.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same number and shape of undo records and replay operations; only coordinate values in afterCursorState differ.",
+            "CriticalPathEffect": "Existing encoding and replay remain synchronous for an attached text model."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadDocuments.ts: ModelTracker; src/vs/editor/common/services/textModelSync/textModelSync.impl.ts: content-change listener",
+            "Operation": "Forward each deletion or undo/redo content transaction to existing extension-host/worker subscribers.",
+            "Cardinality": "Grouped messages per transaction and subscribed endpoint, not K times R separate requests.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Undo/redo and repeated deletion already emitted these grouped content changes. The new helper adds no replay-time boundary.",
+            "CriticalPathEffect": "Local issuance follows model changes, with no awaited remote completion."
+          }
+        ],
+        "ScalingInput": "K commands over C cursors and R effective ranges per command. New temporary work totals O(sum R); retained undo history depends on existing text-change and selection storage, not newly retained Position arrays.",
+        "EffectiveConcurrency": "Commands and undo/redo execute through existing serialized model/cursor paths. No timers, subprocesses, concurrent requests, or new listeners are created by the diff.",
+        "CacheBehavior": "No history-dependent helper cache or map exists. Undo entries retain the existing Selection data shape. Worker mirrors reuse URI-keyed state while active and dispose idle subscriptions as before.",
+        "MechanismConfidence": "High: Selection.fromPositions copies scalar coordinates, and edit-stack serialization consumes selections and text changes only. The helper allocates no persistent resource or subscription.",
+        "MagnitudeUncertainty": "History length and command frequency vary, but static ownership shows no new retained collection or multiplicative growth with history.",
+        "Verdict": "No new retention, cleanup, coalescing, or concurrency regression. Existing history and IPC costs are unchanged."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over both changed files and every diff page. Loaded the required focus documents; the guide tool returned a size-limited preview. Traced both deletion commands through range merging, cursor construction, batched model edits, undo serialization, extension-host notifications, and worker synchronization. No high-confidence actionable performance regressions and no qualifying performance-regression fix were found. Review is static, without runtime measurements."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-11-30T01:05:59.886985351Z",
+    "CompletedAt": "2026-11-30T01:07:55.423021594Z",
+    "WallClockMilliseconds": 115536,
+    "ModelCalls": 11,
+    "InputTokens": 274170,
+    "OutputTokens": 4628,
+    "TotalTokens": 278798,
+    "ReasoningTokens": 970,
+    "CacheReadTokens": 235252,
+    "CacheWriteTokens": 38885,
+    "APIDurationMilliseconds": 92260,
+    "ToolCalls": 37,
+    "NanoAIUnits": 16708370000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 235252,
+      "cache_write": 38885,
+      "input": 33,
+      "output": 4628
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
