@@ -1,0 +1,258 @@
+{
+  "PullRequest": {
+    "Number": 350989,
+    "Title": "agentHost: pause terminal output while a client falls behind",
+    "Body": "Fixes #350548\r\n\r\nTerminal output reaches clients through a windowed state channel, but nothing slowed the PTY when a client couldn't keep up. Over a slow link such as a dev tunnel, a program that writes quickly (for example a build or a log tail) fills that terminal channel's send queue within seconds. The host then fails the channel with `backlogLimitExceeded` and closes the client's whole connection, so every chat on that host reconnects, and that repeats for as long as the program runs.\r\n\r\n### Change\r\n\r\n- `AgentHostConnectionChannels` reports through `onDidChangeBacklog` when a state channel's queued bytes cross a high-water mark (4 MiB) and when they drain below a low-water mark (1 MiB). It also reports the channel as caught up when the channel goes away.\r\n- `ProtocolServerHandler` asks the agent service to hold that channel's output while the client is behind, and releases the hold when the client catches up or disconnects.\r\n- `AgentHostTerminalManager.holdOutput` pauses reading the PTY while at least one hold is active, so the program blocks on its writes instead of the host queueing unbounded output. Holds are counted per terminal, and releasing one is idempotent.\r\n\r\nOnly terminal channels have a producer that can be held. Other channels report a backlog but nothing pauses them.\r\n\r\nTradeoff: if several clients watch the same terminal, one slow client pauses output for all of them until it catches up. That's better than the current behaviour, where the slow client's connection keeps dropping.\r\n\r\nThis pairs with #350550, which makes the server notice a connection it closed right away, without waiting for the liveness timeout.\r\n\r\n### Testing\r\n\r\n- New `agentHostConnectionChannels.test.ts` covers backlog reporting at the thresholds and on dispose.\r\n- New test in `agentHostTerminalManager.test.ts`: \"pauses PTY output while any output hold is active\".\r\n- `scripts\\test.bat --run` on `agentHostConnectionChannels`, `agentHostTerminalManager`, `protocolServerHandler`, `copilotShellTools`, `agentHostChannel` and `agentHostChannelDelivery` tests: 712 passing, 12 pending.\r\n- `pnpm run typecheck-client` and oxlint on the changed files pass.\r\n- End to end:\r\n  - Setup: a Code OSS Agents window connected over a dev tunnel to an agent host built from this branch, running in WSL.\r\n  - Ran `timeout 90 sh -c 'while :; do head -c 1000000 /dev/urandom | base64 -w 0; echo; done'` in a remote terminal.\r\n  - Result: the command finished, the terminal stayed responsive, and the host logged no channel failures and no reconnects.\r\n  - Without this change, the same setup closed the connection with `backlogLimitExceeded` every 8–9 seconds.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/350989",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "6d819674258f6de6e5c918cc58e8ebc1664e91df",
+    "HeadRef": "dmitrivMS/ah-terminal-backpressure",
+    "HeadSHA": "9bbbd925ab0b1af4e78a74ecd4d6c8cacf4c60af",
+    "CreatedAt": "2026-11-29T04:12:55Z",
+    "UpdatedAt": "2026-11-29T20:45:31Z",
+    "MergedAt": null,
+    "Labels": [
+      "agent-host"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/agentHostTerminalManager.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 554,
+      "BasePath": "src/vs/platform/agentHost/node/agentHostConnectionChannels.ts",
+      "BaseLine": 64,
+      "IntroducingPath": "src/vs/platform/agentHost/node/agentHostConnectionChannels.ts",
+      "IntroducingCommit": "2b6ab699bce9a529341f64ac9ebed66353198521",
+      "MechanismFamily": "concurrency-burst",
+      "PerformanceCategory": "network",
+      "Mechanism": "A fast PTY producer kept enqueueing state actions while a slow client's window or transport was blocked. Bounded tail coalescing did not bound the number of queued messages or their total bytes over time; hitting delivery's hard backlog cap failed the subscription and closed the client's shared transport.",
+      "Symptom": "Sustained terminal output over a slower connection accumulates a large send backlog and eventually disconnects the shared client transport, interrupting all its channels and forcing reconnect/recovery work. This follows statically from the queue and failure path; no timing measurements were made.",
+      "FixedBehavior": "Applies hysteretic producer backpressure at more than 4 MiB or 512 queued messages, resumes after both counters reach at most 1 MiB/128, and reference-counts holds across watching clients. Pending parsed segments are retained in stream order while PTY reads are paused, so sustained production no longer fills the channel queue and repeatedly closes the connection.",
+      "Evidence": "The blamed base line sends every state notification into AgentHostChannelSubscription without any producer feedback. PTY onData -\u003e _handlePtyData/_dispatchSegments -\u003e dispatchServerAction -\u003e ProtocolServerHandler._recordAndBroadcastAction/_sendAction -\u003e StateChannel.send reaches AgentHostChannelDelivery.send. Its unchanged credit window stops transmission, not production; its 1024-message/128-MiB backlog caps eventually reject sends and AgentHostChannelSubscription._failed disposes the whole transport. TerminalData coalescing only merges an unsent tail smaller than a frame, so sustained output still grows the queue. Added StateChannel._trackBacklog/_updateBacklog reports high/low byte and message thresholds; ProtocolServerHandler lines 867-875 obtains one hold per backlogged connection/channel; added terminal-manager line 554 pauses the existing PTY on the first hold. Base blame identifies the windowed-state-channel introducing commit.",
+      "Confidence": 0.97
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "unbounded-retention",
+      "cleanup-lifecycle",
+      "serialization-allocation",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Stream sustained PTY output to local or remote watching clients, including a slow tunnel and small negotiated frames.",
+        "CriticalPath": "PTY data is parsed and broadcast synchronously into each active client's channel queue. Display progress requires scheduler transmission and peer credit. Crossing the high watermark pauses further PTY reads; output resumes after every watching client's hold is released.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostTerminalManager.ts: _setPtyPaused",
+            "Operation": "Pause/resume reads from the existing node-pty process.",
+            "Cardinality": "One pause on the terminal's zero-to-one hold transition and one resume on its final release, not one call per output segment or watcher.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "PTY reads continued regardless of the windowed send backlog.",
+            "CriticalPathEffect": "Intentionally blocks the output-producing process when its downstream consumer cannot keep up."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/common/agentHostChannelDelivery.ts: send and sendFrame",
+            "Operation": "Serialize/coalesce notifications and construct bounded transport frames.",
+            "Cardinality": "Per emitted notification per relevant active client before coalescing; adjacent unsent TerminalData merges only while its tail is below the negotiated frame limit. Additional serialization occurs per transmitted frame.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same serialization and bounded-tail coalescing ran without producer backpressure.",
+            "CriticalPathEffect": "Existing enqueue/transmission work; the new backlog check reads constant-time counters and attaches one completion callback per original send."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/webSocketTransport.ts: WebSocketProtocolTransport.send",
+            "Operation": "Send serialized channel frames and receive credit over the WebSocket.",
+            "Cardinality": "One send per scheduled data/control frame per subscribed active client; framing, credit batching and transport buffering budgets are unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same link carried frames, but prolonged producer/consumer imbalance reached the hard backlog limit and closed the shared connection.",
+            "CriticalPathEffect": "Link bandwidth and credit determine queue drainage and therefore the duration of a hold."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/messagePortProtocolServer.ts: MessagePortProtocolTransport.send and MessagePortProtocolServer.listen",
+            "Operation": "Publish serialized frame events through the existing MessagePort server channel.",
+            "Cardinality": "One event per scheduled frame for each connected local transport; no new IPC is used to request a hold.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical IPC delivery and credit path without PTY throttling.",
+            "CriticalPathEffect": "Local-client delivery and credit govern drainage just as on remote transports."
+          }
+        ],
+        "ScalingInput": "Output byte rate minus the effective delivery rate, negotiated frame size, and distinct watching client IDs. Default high thresholds are greater than 4 MiB or 512 queued messages; both counters must reach at most 1 MiB/128 to release.",
+        "EffectiveConcurrency": "One channel scheduler per transport, with fair channel selection, 256-KiB send bursts and receive-window credit. Broadcasts target only the newest connection for each client ID. Holds are deduplicated per connection/channel and reference-counted per terminal; the slowest watcher intentionally limits the shared producer.",
+        "CacheBehavior": "Queues and flow-control counters are connection-local, not caches. Existing notification coalescing remains intact. Warm streaming adds no snapshot or service lookup beyond an in-memory terminal-map lookup on backlog transitions.",
+        "MechanismConfidence": "High: traced the PTY-to-state-action-to-channel-delivery path and its existing hard-cap/transport-failure path, plus the added pause/resume feedback.",
+        "MagnitudeUncertainty": "Actual throughput, pause frequency and native PTY buffering vary by platform/link; no runtime timing or native node-pty implementation measurements were available.",
+        "Verdict": "No introduced regression established. This bounds accumulated output and fixes the prior backlog-failure mechanism. Shared throttling across watchers is an explicit scheduling tradeoff."
+      },
+      {
+        "Scenario": "Create a PTY terminal and subscribe or resubscribe to its initial state snapshot.",
+        "CriticalPath": "Creation retains the existing cwd/shell resolution, shell-integration setup, PTY spawn and first-output wait. StateChannel.start obtains the current in-memory snapshot, enqueues it after the response, and now tracks its backlog; a large snapshot may hold the terminal until transmission drains.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentHostTerminalManager.ts: createTerminal, getDefaultShell and _resolveCwd",
+            "Operation": "Check configured shell/cwd and create/copy shell-integration files when required.",
+            "Cardinality": "Existing checks per creation plus mkdir/copy per injection file; no filesystem work was added to backlog checks or hold release.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same shell/cwd checks and optional integration-file setup.",
+            "CriticalPathEffect": "Existing startup prerequisites, not moved or repeated by the diff."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostTerminalManager.ts: _spawnPty",
+            "Operation": "Spawn the user's shell through node-pty.",
+            "Cardinality": "One PTY process per created terminal, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same process creation and first-output wait.",
+            "CriticalPathEffect": "Existing prerequisite before first output; the new fields do not eagerly spawn anything."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/agentHostConnectionChannels.ts: StateChannel.start; src/vs/platform/agentHost/common/agentHostChannel.ts: sendSnapshot",
+            "Operation": "Serialize the authoritative state snapshot and send it through the existing framed network/IPC path.",
+            "Cardinality": "One snapshot per existing start/resubscribe call. AgentService.getSnapshot uses terminal/state-manager memory; no new database/network read is caused by backlog tracking.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same snapshot acquisition, serialization and transmission, without backlog tracking.",
+            "CriticalPathEffect": "Snapshot transmission already gates the subscriber's baseline. The new hold only limits subsequent production while that transmission is behind."
+          }
+        ],
+        "ScalingInput": "Created terminals, explicit subscription starts, snapshot size and effective transport bandwidth. PTY text scrollback is already trimmed at 100,000 characters; other state-channel snapshots can be larger.",
+        "EffectiveConcurrency": "Existing asynchronous terminal creation is unchanged. Snapshots share the per-transport scheduler and per-channel window. Each send promise is tracked once; resubscribing preserves the existing subscription/counters rather than allocating another producer.",
+        "CacheBehavior": "New and warm terminal subscriptions both read the existing managed-terminal state. Resubscription retains the delivery object and updates its receive limits. No new cache, invalidation dependency or negative-cache behavior is introduced.",
+        "MechanismConfidence": "High: inspected creation, snapshot ownership, AgentService.getSnapshot/subscribe and StateChannel.start.",
+        "MagnitudeUncertainty": "Shell startup latency and non-terminal snapshot sizes are deployment-dependent; their existing costs are not amplified by the changed code.",
+        "Verdict": "No high-confidence performance regression. Creation boundaries and snapshot multiplicity are unchanged; snapshot completion also rechecks the low watermark."
+      },
+      {
+        "Scenario": "Reconnect with an overlapping older connection, disconnect the active connection, or roll back failed initialization.",
+        "CriticalPath": "Attaching the new connection makes it authoritative before releasing superseded holds. If it disappears, the remaining active connection's backlogged channels reacquire holds before departing subscriptions release theirs. Initialization does not await a backlog drain.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/protocolServerHandler.ts: _attachConnection, _restoreOutputHolds and closeConnection; src/vs/platform/agentHost/node/agentHostTerminalManager.ts: holdOutput",
+            "Operation": "Release/reacquire holds that may resume or pause an existing PTY.",
+            "Cardinality": "Per actually held or backlogged terminal channel on the affected connections; native pause/resume occurs only at terminal hold-count edges.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Connection lifecycle did not manage producer holds.",
+            "CriticalPathEffect": "Synchronous lifecycle work with no drain await or added subprocess creation. Restoring first avoids an unthrottled gap."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/protocolServerHandler.ts: reconnect response and _releaseClientSubscriptions",
+            "Operation": "Existing handshake/snapshot/replay delivery and connection closure over the transport.",
+            "Cardinality": "Existing handshake per connection and existing recovery data per restored subscription; the hold maps add no RPC or handshake round trip.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same handshake/recovery path, with no producer throttling during overlap.",
+            "CriticalPathEffect": "Original recovery traffic remains necessary; resumed held output follows the normal scheduler."
+          }
+        ],
+        "ScalingInput": "Live overlapping connections for one client ID and served/backlogged channels on the surviving active connection, not total historical clients or all terminal output messages.",
+        "EffectiveConcurrency": "Connections are ordered per client ID; only the newest receives broadcasts. The new scan of older connections occurs on attachment, and restoration scans the remaining active connection's served channels. At most one hold per connection/channel is installed.",
+        "CacheBehavior": "Hold maps are connection-owned and removed by their disposable stores. Superseded maps are cleared; restoration checks existing keys. Channel removal clears backlog status, and late completion callbacks ignore disposed subscriptions.",
+        "MechanismConfidence": "High: traced attach, close, failed-initialization rollback, channel disposal and DisposableMap ownership, including reentrant release ordering.",
+        "MagnitudeUncertainty": "Large numbers of overlapping connections are possible but not established as a normal hot path. Added scans are connection lifecycle operations rather than per-message collection scans.",
+        "Verdict": "No concrete retention leak or lifecycle-induced performance regression established."
+      },
+      {
+        "Scenario": "Execute an agent shell command, hold output mid-PTY chunk, then finish, exit, unsubscribe or dispose the terminal.",
+        "CriticalPath": "Shell execution waits for command-finished/exit notifications or its existing timeout. Output segments already read are dispatched in order, or retained while held; deferred exit is reported after retained output drains. Terminal disposal still kills the process and removes managed ownership.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostTerminalManager.ts: writeInput, _setPtyPaused and disposeTerminal",
+            "Operation": "Write command/input to the existing PTY, pause/resume reads, and kill on disposal.",
+            "Cardinality": "Existing writes per command/input and existing kill per disposal; added pause/resume only at hold-count transitions.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Writes and disposal were unchanged, but output/exit dispatch did not wait for downstream backpressure.",
+            "CriticalPathEffect": "Command completion can intentionally be paced by a slow watching client. Exit reporting follows held output; no new command or timer is spawned by releasing a hold."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/agentHostTerminalManager.ts: _dispatchSegments and reportExit; src/vs/platform/agentHost/node/protocolServerHandler.ts: _sendAction",
+            "Operation": "Deliver terminal data, command and exit state actions over the existing network/IPC channel.",
+            "Cardinality": "Same ordered actions from parsed output, deferred rather than duplicated. Retained segments come from output already read at the pause boundary.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Actions were dispatched immediately, even when a client queue was approaching failure.",
+            "CriticalPathEffect": "Peer drainage releases holds; shell-tool listeners then observe completion through the existing events."
+          }
+        ],
+        "ScalingInput": "Segments in already-read PTY chunks, active holds and the consumer's drainage rate; not complete terminal history on each release.",
+        "EffectiveConcurrency": "Parsed output dispatch is synchronous and ordered per terminal. The PTY is paused during holds; releasing the last hold drains retained segments and can synchronously establish another hold. Multiple holds do not create multiple readers or replay the same completed output.",
+        "CacheBehavior": "Held segments are taken and cleared before dispatch; late release checks managed-terminal identity to avoid resuming a replaced/disposed terminal. Existing content trimming and headless-terminal lifecycle remain in place.",
+        "MechanismConfidence": "High for JavaScript dispatch/ownership paths and shell-tool completion reachability. Native buffering behavior was not measured.",
+        "MagnitudeUncertainty": "A slow spectator can prolong a command and interact with existing command timeouts, but that is the intentional producer-backpressure policy, not independently established accidental work or retention.",
+        "Verdict": "No actionable unintended performance regression. Deferred segment and exit ordering preserves bounded production rather than rebuilding history."
+      },
+      {
+        "Scenario": "Send non-PTY output-terminal, chat, session and other state-channel updates.",
+        "CriticalPath": "The existing producer emits actions and the existing state-channel delivery serializes and sends them. The added pre/post-send backlog checks observe counters; holdChannelOutput performs a terminal-map lookup and returns undefined for non-PTY channels.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/agentHostConnectionChannels.ts: StateChannel.send/_trackBacklog; src/vs/platform/agentHost/common/agentHostChannelDelivery.ts: send",
+            "Operation": "Existing state-notification serialization and network/IPC delivery, with new constant-time counter checks and completion handlers.",
+            "Cardinality": "Original send/coalescing cardinality is unchanged; one new completion handler per original state send, not per frame or history item.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical expensive delivery work without the bookkeeping callback.",
+            "CriticalPathEffect": "No additional authoritative state read, filesystem/database access, network request or serialization pass is introduced."
+          }
+        ],
+        "ScalingInput": "Original state-notification count and subscribed active clients; effective message coalescing and scheduler budgets remain unchanged.",
+        "EffectiveConcurrency": "Existing per-transport schedulers and producer concurrency are unchanged. Service hold requests are direct in-process calls only on backlog-state transitions; there is no per-message IPC lookup.",
+        "CacheBehavior": "No new retained cache. Unsupported channel producers do not allocate holds; counters live with their existing connection-local subscription.",
+        "MechanismConfidence": "High: verified optional service dispatch delegates directly to the PTY terminal map and does not reach SDK/database/file APIs.",
+        "MagnitudeUncertainty": "Constant per-send Promise/counter overhead is real but no material performance degradation is established from static evidence.",
+        "Verdict": "No reportable regression; richer queue observability does not itself increase expensive boundary cardinality."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all 13 changed files and every diff page, including producer/delivery call paths, native transport boundaries, shell-tool completion and cleanup/reconnect ownership. No introduced high-confidence performance finding qualified. Recorded the concrete backpressure regression fix with base blame provenance. Review was read-only and static; no profiling or native PTY measurements were performed."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-11-30T22:57:21.20160693Z",
+    "CompletedAt": "2026-11-30T23:01:11.146999905Z",
+    "WallClockMilliseconds": 229945,
+    "ModelCalls": 13,
+    "InputTokens": 883189,
+    "OutputTokens": 9620,
+    "TotalTokens": 892809,
+    "ReasoningTokens": 3368,
+    "CacheReadTokens": 781310,
+    "CacheWriteTokens": 101840,
+    "APIDurationMilliseconds": 200845,
+    "ToolCalls": 64,
+    "NanoAIUnits": 42900900000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 781310,
+      "cache_write": 101840,
+      "input": 39,
+      "output": 9620
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
