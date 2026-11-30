@@ -1,0 +1,131 @@
+{
+  "PullRequest": {
+    "Number": 350938,
+    "Title": "Transpose: keep CRLF line breaks and emoji intact",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nTranspose (`editor.action.transpose`) at the end of a line swaps the last character with the line break. In a file with CRLF line endings it reversed `\\r\\n` as two characters, so `hello` + CRLF + `world` became `hell\\r\\n\\r\\no…`, adding a blank line. And it reversed UTF-16 code units, so transposing next to an emoji split it into two broken characters.\n\nThis PR reads the range with LF line endings, reverses by code points with `Array.from`, and puts the cursor after the transposed characters, so it also moves past an emoji.\n\n## How to test\n\n| Command | Result |\n|---|---|\n| `./scripts/test.sh --run src/vs/editor/contrib/linesOperations/test/browser/linesOperations.test.ts` | passes; the new test fails without the fix |\n| `./scripts/test.sh --workers 4`, with all the fixes of this batch applied | passed, except `chatListWidget.test.ts` and `requestService.test.ts`, which also fail on `main` on my machine |\n| `node_modules/.bin/tsc --project ./src/tsconfig.json --noEmit --skipLibCheck` and `node_modules/.bin/oxlint` on the changed files | no errors |\n",
+    "URL": "https://github.com/microsoft/vscode/pull/350938",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "federicobrancasi",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "6d819674258f6de6e5c918cc58e8ebc1664e91df",
+    "HeadRef": "fbrancasi/transpose-crlf-and-emoji",
+    "HeadSHA": "f968bacd838ffa0940b761bc0cf7228b35c85efc",
+    "CreatedAt": "2026-11-29T01:46:34Z",
+    "UpdatedAt": "2026-11-29T03:42:22Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "synchronous-ui-work",
+      "serialization-allocation",
+      "repeated-work",
+      "boundary-fanout",
+      "cleanup-lifecycle"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Transpose adjacent characters within a line, including emoji, with one or multiple cursors.",
+        "CriticalPath": "TransposeAction.run synchronously reads one small range per eligible empty selection, reverses it, constructs commands, and executes a single batched model transaction before returning. Cursor-state computation is synchronous; downstream IPC responses are not awaited.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadDocuments.ts: ModelTracker constructor, lines 99-115",
+            "Operation": "Forward the batched model content-change event through $acceptModelChanged to the extension host.",
+            "Cardinality": "One change message per tracked document transaction, containing accepted edits, rather than one message per cursor. Existing listeners may receive no message if no content change occurs.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The old transpose implementation used the same single executeCommands transaction and the same model-change forwarding.",
+            "CriticalPathEffect": "Event construction and dispatch occur during the existing model-change notification path; the command does not await extension-host processing."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/editor/common/services/textModelSync/textModelSync.impl.ts: WorkerTextModelSyncClient._beginModelSync, lines 100-112",
+            "Operation": "Forward a model-change event to each existing synchronized worker model; send a full snapshot only when the existing service establishes synchronization.",
+            "Cardinality": "One delta message per model transaction per existing worker synchronization, with O(K) bounded edit payload. Unsynchronized models have no delta listener; synchronization initialization remains owned by the existing service.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same model transaction triggered the same delta listener before the PR; no worker initialization, listener fan-out, or snapshot frequency is added.",
+            "CriticalPathEffect": "Existing change-event dispatch is synchronous, but worker processing is asynchronous and not awaited by transpose."
+          }
+        ],
+        "ScalingInput": "K eligible empty selections, normally one, bounded by the editor's multiCursorLimit (default 10,000). Each validated range contains at most four UTF-16 code units, representing at most two complete code points. Overlapping edit commands are filtered by CommandExecutor before the single model transaction.",
+        "EffectiveConcurrency": "The selection loop and command execution remain serial on the editor thread. All accepted edits are grouped into one pushEditOperations call with deferred content events; no new tasks or concurrency bursts are introduced.",
+        "CacheBehavior": "Range reads use the existing in-memory piece tree; there is no new cache or cache invalidation. Existing extension-host tracking and worker model synchronization determine whether change messages are sent. Worker synchronization is keyed by model URI; first synchronization sends a snapshot, but this diff does not introduce or relocate that initialization.",
+        "MechanismConfidence": "High: the changed ranges, surrogate-aware validateRange, bounded piece-tree extraction, replacement command implementations, transaction grouping, and IPC listeners were traced directly.",
+        "MagnitudeUncertainty": "No timings are available. Very large cursor counts can already make editing expensive, but the changed reversal handles only a constant-size string per cursor.",
+        "Verdict": "No reportable regression. Array.from replaces split on bounded strings, not document-sized data. ReplaceCommand removes temporary tracked-selection creation and cleanup rather than adding retention or work. Existing command collection costs and IPC paths are not introduced or amplified by this diff."
+      },
+      {
+        "Scenario": "Transpose the last character and a line break in LF or CRLF documents, including emoji and multi-cursor edits.",
+        "CriticalPath": "For each eligible cursor at a nonfinal line end, read the final character plus one line break from the in-memory model, normalize that bounded extracted text to LF, reverse by code points, and apply all commands in one synchronous model transaction. No file read or save is added to the command.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadDocuments.ts: ModelTracker constructor, lines 99-115",
+            "Operation": "Send the resulting grouped content-change event to the extension host.",
+            "Cardinality": "One event per tracked model transaction, containing accepted cursor edits. The changed CRLF representation does not add messages or full-document serialization.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "One grouped transaction and its existing change notification were already used for line-end transpose.",
+            "CriticalPathEffect": "Uses the existing event-dispatch path; remote consumption is not awaited."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/editor/common/services/textModelSync/textModelSync.impl.ts: WorkerTextModelSyncClient._beginModelSync, lines 110-112",
+            "Operation": "Send the grouped model delta to existing worker synchronization listeners.",
+            "Cardinality": "One delta per transaction per existing synchronized worker model, independent of the number of cursors except for the edit payload.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The identical synchronization listener received the old transpose transaction; this diff neither initializes more workers nor sends extra events.",
+            "CriticalPathEffect": "Dispatch is part of existing content notification; worker processing remains outside the command's awaited critical path."
+          }
+        ],
+        "ScalingInput": "K eligible empty selections at nonfinal line ends. Each extracted range is at most one complete code point plus one line break (at most four UTF-16 units before CRLF normalization). Empty lines read only the line break; final-line cursors are skipped.",
+        "EffectiveConcurrency": "Serial per-selection preparation followed by one grouped command transaction and deferred model notifications. No per-cursor asynchronous boundary, new parallelism, or new retained state.",
+        "CacheBehavior": "Existing piece-tree state is reused. LF normalization applies to the extracted substring in PieceTreeBase.getValueInRange, not to the whole model. Cold and warm behavior have the same bounded extraction; existing worker and extension-host synchronization are unchanged.",
+        "MechanismConfidence": "High: traced the explicit LF preference through TextModel and PieceTreeTextBuffer into PieceTreeBase, which normalizes only the extracted range, and confirmed unchanged batched command execution.",
+        "MagnitudeUncertainty": "The normalization regex adds only constant-size work per applicable cursor. Exact runtime costs and usage frequency are unmeasured; no realistic document-size-dependent regression mechanism was found.",
+        "Verdict": "No reportable performance regression. The new normalization and code-point reversal remain bounded per cursor. The PR fixes CRLF and surrogate-pair correctness, not a demonstrated historical performance regression eligible for provenance reporting."
+      }
+    ],
+    "Summary": "Completed the distinct performance-review pass against base 6d819674258f6de6e5c918cc58e8ebc1664e91df. Inspected the complete two-file inventory and all diff pages, surrounding tests, bounded extraction, replacement ownership, cursor limits, batching, and existing synchronization boundaries. No high-confidence diff-introduced performance regressions or concrete performance-regression fixes found. Static review only."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-11-30T09:46:29.406713113Z",
+    "CompletedAt": "2026-11-30T09:48:19.948540552Z",
+    "WallClockMilliseconds": 110541,
+    "ModelCalls": 9,
+    "InputTokens": 205288,
+    "OutputTokens": 3375,
+    "TotalTokens": 208663,
+    "ReasoningTokens": 630,
+    "CacheReadTokens": 169169,
+    "CacheWriteTokens": 36092,
+    "APIDurationMilliseconds": 88241,
+    "ToolCalls": 32,
+    "NanoAIUnits": 14095090000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 169169,
+      "cache_write": 36092,
+      "input": 27,
+      "output": 3375
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
