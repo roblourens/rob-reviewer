@@ -46,3 +46,8 @@ Evaluate positive and negative cache states separately. Check whether misses, em
 ## Missing coalescing revealed by shipped fixes
 
 Check work triggered by rapid successive versions or events before the expensive boundary. Establish whether cancellation occurs before issuance or only after work has started, and report changed debounce, batching, or in-flight joining that increases issued operations.
+
+<!-- learned-family:unbounded-retention -->
+## Retention revealed by shipped fixes
+
+Trace closure, cache, listener, and owner reachability after the last active consumer disappears. A bounded container can still retain large per-entry graphs; multiply its capacity by realistic retained payload size and check lifecycle eviction.
