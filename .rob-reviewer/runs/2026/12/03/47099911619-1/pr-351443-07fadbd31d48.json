@@ -1,0 +1,327 @@
+{
+  "PullRequest": {
+    "Number": 351443,
+    "Title": "agentHost: run utility requests in throwaway runtime sessions",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nBuilds on #349506. The agent host's utility requests now run in short-lived (\"throwaway\") Copilot runtime sessions instead of separate model clients:\n\n- **BYOK models served by a registered model source** (session titles, pull request title and description) run in a session on the source's endpoint and credential, instead of going through the renderer BYOK bridge. This applies only while `chat.agentHost.byokModels.directEndpoints.enabled` registers model sources, so with the setting off (the default) nothing changes for BYOK.\n- **Copilot** (session titles, pull request title and description, commit messages and branch names) run in a session on the first utility model the Copilot account lists, which the runtime sends as background work. `CopilotApiService.utilityChatCompletion`, the agent host's own Chat Completions client for these requests, is removed.\n\nThe Copilot route needs runtime support for sessions on utility models, so this PR also bumps the Copilot SDK to 2.0.7-preview.2 (runtime 1.0.120-2). It doesn't depend on github/copilot-agent-runtime#47132.\n\n## What moved off the bridge\n\n**Copilot agent: `IAgent.completeWithModelSource`** (new, optional)\n- Runs one tool-free completion on a model source's model outside any chat (`CopilotCompletionSessions`).\n- The session follows the account service's `login()` recipe: config discovery off; no cross-session store, infinite sessions or memory; `availableTools: []`; `github-mcp-server` disabled; extensions, canvases and host git off.\n- On top of that it sets:\n  - `github.capi.enabled: false`, so no Copilot model is selectable;\n  - a replaced system message, with skills and custom instructions off and `TGREP` off;\n  - streaming, as chats use.\n- It registers only that model's provider: the same `runtimeProvider`/`runtimeModel`, key handling and `reasoningSummary: 'none'` rule the session launcher uses for direct models. The request's cap goes in `maxOutputTokens`, except on Chat Completions models: as in their chats, they get none, since the runtime sends it as `max_tokens`, which reasoning models reject.\n- The agent sends with `sendAndWait`, returns the reply, then disconnects and deletes the session in the background.\n- From the start until the session is deleted, it's hidden from chat discovery, and it counts as using its source, so a draining source isn't removed under it.\n- It re-reads the model's registration after the client starts and after the session is created. If the source withdrew the model or replaced its key meanwhile, it sends nothing and fails with `AgentModelSourceUnavailableError`, so the request moves to the bridge. A request already sent finishes, as a running turn's does.\n- A 401 from the endpoint (without Copilot's request IDs) marks the key rejected, as a turn's does.\n- A model whose source is draining or has no credential is refused with `AgentModelSourceUnavailableError`, before any session exists.\n\n**`AgentHostUtilityModelService` routing**\n- `byokUtilityModelDefault: mainAgent` on a chat whose model comes from a model source now runs on that model. It used to fail closed with `byokModelUnavailable` (\"Utility requests can't use these models outside a session\" in #349506). This also applies on remote hosts with model sources. Remote hosts still ignore `utilitySmallModel`, as before.\n- A `utilitySmallModel` override (`vendor/id`) now also matches models that a source serves: source `vscode.byok/\u003cagent\u003e/\u003cvendor\u003e/\u003cgroup\u003e`, alias `\u003cvendor\u003e/\u003cgroup\u003e/\u003cid\u003e`. The bridge stops listing those models, so an override naming one used to find no match and silently fall back to the default route, which could be Copilot.\n- A chat still saved on a bridged model's ID, with a direct copy of that model, uses the direct copy for `mainAgent`.\n- Unchanged:\n  - `copilot` and `none` behave as before;\n  - BYOK selections still fail closed;\n  - a request never falls back to Copilot;\n  - cancellation, errors, `AgentHostUtilityModelUnavailableError` reasons and `agentHost.utilityModelCall` telemetry are the same. A direct call reports as a BYOK call with the runtime's token usage. A source that refuses its model before any request reports nothing, like a disconnected bridge.\n- The bridge stays the fallback:\n  - while a source can't serve its model, for example before its key arrives, the request goes to the bridge's copy, on hosts with a bridge and with BYOK enabled;\n  - every model no source serves stays on the bridge.\n\n## Copilot utility requests in throwaway sessions\n\n**Copilot agent: `IAgent.completeWithUtilityModel`** (new, optional)\n- `CopilotCompletionSessions` (renamed from `CopilotModelSourceCompletions`) now runs both kinds of completion with one session lifecycle.\n- It lists the account's models with `rpc.models.list({ includeUtilityModels: true })` and uses the first one marked `utility: true`. The choice is remembered per account until a request on it fails.\n- The session uses the same minimal configuration as a model source completion, with the Copilot API on, the caller's GitHub token (`github.token`), and runtime telemetry off. On GitHub Enterprise it uses the client's own account, as model listing does.\n- The runtime picks the model's sampling settings and has no output cap for Copilot models, so a request's `maxTokens` (titles) no longer applies on this route.\n- An account that lists no utility model fails with `AgentUtilityModelUnavailableError`, before any session exists.\n\n**`ICopilotUtilityModelService`** (new, replaces `utilityChatCompletion` for its four callers)\n- Finds the agent that runs Copilot utility models and returns the reply.\n- Reports `agentHost.utilityModelCall` as before, from the session's `assistant.usage` and `session.error` events: model, invoked model, finish reason, token counts (including cached prompt tokens), HTTP status on failure, and the `x-github-request-id` and `x-copilot-service-request-id` values. The client-generated request ID is no longer reported, since the runtime sends the request. Calls that fail before reaching a utility model aren't reported, as before.\n- `AgentHostUtilityModelService` maps a missing utility model to a new reason, `copilotUtilityModelUnavailable`. Titles and branch names fall back as they do for other failures; pull request text and commit messages show \"Your Copilot account has no model to generate …\".\n- The commit handler no longer adapts its cancellation token to an `AbortSignal`.\n\n**Client restarts**\n- A client restart applies startup configuration such as managed permission policy, and a turn that starts while a restart is parked runs on the old client. Completions used to hold off restarts; with a title session after each chat's first turn, that often let the next turn run without a newly managed ask (caught by the managed permissions E2E suite).\n- A restart now ends a running completion instead. The request fails as any interrupted utility request does, and its session is deleted with the client that replaced it, hidden from the agent's chats until then.\n\n## What's left on the bridge, and why\n\nNothing is deleted, as agreed with @lramos15.\n- Third-party `vscode.lm` providers are BYOK too (`isBYOK` for any non-Copilot extension), and only the bridge can serve them, so the bridge itself stays. The goal is that the built-in providers no longer need it.\n- `chat.agentHost.byokModels.directEndpoints.enabled` keeps its default (off) and stays experiment-controlled. Until it's on, every built-in provider's sessions and utility requests use the bridge.\n- With it on, #349506's \"Still on the bridge\" cases remain, and each needs a change outside this PR:\n  - Custom Endpoint, Custom OAI and Azure Responses models without `thinking`: the runtime sends `include` (#349506's runtime ask).\n  - Headers that may carry a credential: these would need secret headers delivered with the credential, an AHP change.\n  - `modelOptions` and `streaming: false`: runtime support.\n  - Custom OAI `/messages` URLs; keyless Azure before the user has chosen an account for the Copilot extension; keys kept in the settings file rather than secret storage; more than 512 models in a group.\n- Utility requests that a direct completion can't take (assistant messages, or other than exactly one user message) use the bridge. No current caller sends them.\n\n**Window utility requests (not built here; needs an AHP change)**\n- Thinking titles, goal summary, tool risk, edit explanation, dictation cleanup, issue title and MCP sampling don't use the bridge. They call vscode.lm in the window, and the Copilot extension serves them. This PR moves only the agent host's own utility requests to runtime sessions.\n- Moving them to the agent host has to work with every host, including remote ones and hosts not built by VS Code, so it can't use a VS Code-private connection to the local host. AHP has no command for a one-off request on a model outside a chat today. That route needs one (a model plus MCP-shaped messages in, the reply out), with a capability that hosts advertise and a way to cancel a request. That's a proposal for microsoft/agent-host-protocol, not part of this PR.\n\n## SDK bump\n\n- `@microsoft/copilot-sdk` 2.0.6-preview.0 → 2.0.7-preview.2; Copilot runtime 1.0.119-0 → 1.0.120-2.\n- `package.json`, `remote/package.json`: the SDK version and `copilotRuntimeVersion`.\n- `pnpm-lock.yaml`, `remote/pnpm-lock.yaml`: only `@microsoft/copilot-sdk` and its eight `@microsoft/copilot-sdk-\u003cplatform\u003e` packages change.\n- 19 generated Copilot prompt snapshots (`e2e/providers/__snapshots__/*.prompt.md`), regenerated with `AGENT_HOST_UPDATE_AHP_SNAPSHOTS=1`: the runtime's `task` tool no longer offers the built-in `task` agent type, and the GPT-5 Codex and GPT-5.6 system prompts gain a line asking the model to parallelize independent tool calls.\n- 1 re-recorded E2E fixture (`copilotcli-an-automation-run-restores-mode-and-approvals-after-host-restart.yaml`): the runtime's autopilot continue prompt now also describes what the `task_complete` summary should contain, so the recorded request no longer replayed.\n\nUpstream changes that matter to VS Code:\n- Sessions can run on the account's utility models: `models.list` takes `includeUtilityModels` and marks those models `utility: true`, and a turn on one is sent as background work. This PR's Copilot route depends on it.\n- The prompt and tool changes above. VS Code doesn't reference the removed `task` agent type.\n\n## Runtime asks\n\nMeasured against the bundled runtime with a loopback endpoint. Neither is worked around in VS Code; both apply to Copilot utility sessions too.\n\n| Ask | Why | Tracking |\n| --- | --- | --- |\n| Don't leave `session-state/.session-operation-locks/\u003cid\u003e.lock` behind after `deleteSession` | Each completion leaves one empty lock file, so they accumulate over time. The runtime keeps them on purpose, since deleting one while another process acquires it could let two processes hold the same lock. | github/copilot-agent-runtime#49997 |\n| An option to leave out runtime-added context, for sessions whose host owns the prompt | The user message reaches the endpoint as `\u003ccurrent_datetime\u003e…\u003c/current_datetime\u003e\\n\\n\u003cprompt\u003e` even with a replaced system message. The spike also saw an `Attached image` label before images. | github/copilot-agent-runtime#26370 |\n\nNot pursued for now, because they're cosmetic for titles and PR text:\n- per-send sampling options (the bridge sends `temperature: 0.1, top_p: 1`; the session sends neither on Chat Completions);\n- leaving Copilot's `x-initiator`/`x-interaction-type` headers off requests to BYOK endpoints;\n- a lighter mode for short-lived sessions (a completion takes about 21 ms against an instant local endpoint, plus deletion after it returns).\n\nThe spike's Copilot-only asks (selecting utility models hidden from the model picker, and sending their requests as background work) are addressed by the runtime in this SDK.\n\n## Validation\n\nLocal (macOS), Node 24.22.3, on the final commit:\n- `pnpm install --frozen-lockfile` (VS Code feed) and `pnpm run gulp --tasks-simple` (checks `copilotRuntimeVersion`): passed.\n- `pnpm run typecheck-client`: passed.\n- `pnpm run oxlint` on the 30 changed TypeScript files: passed.\n- `pnpm run precommit` (hygiene, run by the commit hook): passed.\n- `pnpm run valid-layers-check`: passed.\n- `pnpm run build-fast --client-only`, then `./scripts/test.sh --runGlob 'vs/platform/agentHost/test/**/*.test.js'`: 19,333 passing, 0 failing (79 pending). New and changed cases:\n  - `agentHostUtilityModelService.test.ts`: direct `mainAgent` routing (local, disconnected renderer, remote); bridge fallback while a source can't serve, and fail closed without a bridge; a chat saved on the bridged copy; the override matching a direct model; the request the agent receives; telemetry for direct calls; a Copilot account without a utility model.\n  - `copilotModelSources.test.ts` (`CopilotCompletionSessions`): the session configuration for both kinds of completion; hidden while alive, then deleted; credential rejection only for a source endpoint's own 401; cancellation; a client restart ends a running completion and its session is deleted with the replacement client; the source withdrawing or replacing its model; no output cap for Chat Completions models; the first `utility: true` model with the caller's or the client's account, remembered until a request fails; no utility model; a failed utility request's status and request IDs.\n  - `shared/copilotUtilityModelService.test.ts` (new): runs on the agent that offers utility models; `agentHost.utilityModelCall` on both telemetry streams without content; failed and empty replies reported; nothing reported for calls that never reach a utility model.\n  - The commit handler, PR handler, title controller, branch name generator, worktree isolation and agent service tests now fake `ICopilotUtilityModelService`; the commit handler test adds an account without a utility model.\n- `pnpm run test-agent-host-e2e` (strict replay, all providers, 10 shards): 990 passing, 0 failing (106 pending).\n- `./scripts/test-integration.sh --runGlob '**/agentHost/test/node/{*,providerIntegration/*,e2e/providers/copilotPromptsE2E}.integrationTest.js'`: 337 passing, 0 failing (9 pending). This includes:\n  - `providerIntegration/copilotUtilityModel.integrationTest.ts` (new): the bundled runtime against a loopback Copilot API that hides `gpt-4o-mini` from the model picker. It runs a completion on it as the account's first utility model, as one request with `X-Initiator: agent` and `X-Interaction-Type: conversation-background` and the replaced system prompt, and the session is gone afterwards.\n  - `providerIntegration/copilotByokDirect.integrationTest.ts`: a model source completion reaches only the source's endpoint with its key, and no file in the isolated home contains the key.\n  - `e2e/providers/copilotManagedSettingsAgentHostE2E.integrationTest.ts`: 15 passing. \"adding managed asks refreshes both materialized default and peer chats\" failed while completions held off client restarts, and passes with the restart change.\n\nAzure and GitHub CI on the final commit:\n- GitHub Actions checks: passed.\n- SDK Validation build (packaged product on every desktop platform): passed.\n- CI build (Windows, Linux and macOS test jobs): Agent Host E2E Tests (Electron), Integration Tests (Electron), Smoke Tests, Unit Tests (Node.js \u0026 Browser) and Copilot Tests passed on all three platforms. Two tests outside this change fail in it, and fail the same way in `main`'s CI: `SessionEnvironmentPicker` \"a window that cannot open the Remote Environments editor …\" (Unit Tests (Electron), all three platforms; passes locally on this branch) and \"Markdown editor pull diagnostics\" (Browser \u0026 Remote Tests, Windows and macOS).\n\nNot run:\n- real Copilot and BYOK providers end to end (covered with loopback endpoints and replay);\n- Code OSS end to end;\n- a remote host;\n- the Microsoft account (M365) Copilot mode.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/351443",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "lramos15",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "c2887ab8e38975d46c9048f050ec5bf2a3152732",
+    "HeadRef": "agents/byok-provider-throwaway-sessions",
+    "HeadSHA": "07fadbd31d48cfe0c6264f20e1f0e93327ee8eb8",
+    "CreatedAt": "2026-12-01T14:52:15Z",
+    "UpdatedAt": "2026-12-03T03:27:37Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "eager-work",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "concurrency-burst",
+      "serialization-allocation",
+      "repeated-work"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Cold and warm Copilot utility completions through the shared runtime",
+        "CriticalPath": "Client acquisition, utility-model lookup on a cache miss, session creation, and one prompt/response must finish before the utility result is available. Session disconnect/deletion and account telemetry reporting are asynchronous relative to returning the result.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClientOnce / client.start",
+            "Operation": "Prepare runtime assets/certificates and start the shared Copilot runtime when no current client exists.",
+            "Cardinality": "One shared startup for concurrent cold callers, with existing recovery/configuration-change restart behavior; zero startups for a healthy warm client.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Direct CAPI utility completions did not themselves require runtime startup. Runtime startup already existed for agent chat and other runtime consumers.",
+            "CriticalPathEffect": "Cold completions wait for startup. Warm completions reuse the client."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_getUtilityModel / _run",
+            "Operation": "List utility models on a cache miss, create one minimal runtime session, and send its single prompt.",
+            "Cardinality": "One shared model-list lookup per cached client/account, followed by one session creation and one prompt send per successful utility request.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The utility service resolved a cached utility model through CAPI and issued a direct non-streaming completion without temporary-session IPC.",
+            "CriticalPathEffect": "Lookup on a miss, creation, and the response are awaited."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:completeWithUtilityModel",
+            "Operation": "The runtime sends the utility prompt to the selected Copilot utility model.",
+            "Cardinality": "One inference request per successful utility completion; no tool loop or per-input-item inference established.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "One direct CAPI inference request was already required; the transport and model-discovery route change.",
+            "CriticalPathEffect": "Model response remains required before returning generated text."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/shared/copilotApiService.ts:_getEntryForToken / _buildClientForToken",
+            "Operation": "Resolve account endpoint and restricted-telemetry context through /copilot_internal/user when the existing account cache misses.",
+            "Cardinality": "One coalesced discovery per token/cache refresh rather than one network lookup per utility completion.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The direct CAPI route used the existing account-discovery cache to obtain its request client.",
+            "CriticalPathEffect": "The new utility service starts telemetry-context resolution without awaiting it on the completion path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_release",
+            "Operation": "Disconnect and delete the temporary session; retry deletion through a replacement client only when cleanup failed and the client changed.",
+            "Cardinality": "One normal disconnect/delete cleanup sequence per created completion session; a replacement-client attempt is failure-dependent.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Direct HTTP utility requests created no temporary runtime sessions to disconnect or delete.",
+            "CriticalPathEffect": "Cleanup runs asynchronously after the completion settles, but source ownership remains tracked until cleanup settles."
+          }
+        ],
+        "ScalingInput": "Number of actual utility requests and distinct account tokens per runtime-client lifetime. Each successful request creates one temporary session and sends one prompt, independently of files or conversation turns included in its bounded prompt.",
+        "EffectiveConcurrency": "Runtime startup/self-healing is shared and coalesced by _ensureClient. Model lookup promises are shared per client/account. Independent completions can create independent sessions concurrently; this is not one subprocess per completion.",
+        "CacheBehavior": "The new model cache is weakly keyed by client with an eight-account LRU of shared promises. Warm successful requests reuse the selected model; absent models and failed lookups are evicted, and non-cancellation completion failures invalidate selection. Previously account discovery and utility-model selection were cached in CopilotApiService. Account telemetry discovery still uses the existing TTL cache and in-flight coalescing.",
+        "MechanismConfidence": "High confidence in shared-startup behavior, constant per-completion session calls, coalesced bounded model caching, and asynchronous cleanup from implementation and focused test coverage.",
+        "MagnitudeUncertainty": "Cold-start time, runtime-internal session persistence/locking costs, and inference timing are not measured. The dependency implementation is not established by the repository diff.",
+        "Verdict": "No high-confidence performance bug established. The architecture introduces bounded session setup and potentially cold startup, but the inspected paths do not demonstrate repeated process creation, successful lookup fan-out, duplicate inference, or unbounded host-side caching."
+      },
+      {
+        "Scenario": "Automatic, refined, forked, and surfaced-session title generation",
+        "CriticalPath": "Eligible title generation awaits optional GitHub enrichment and then one utility completion before applying/persisting the title. Normal automatic generation is scheduled without blocking chat progress. Initial and first-turn refinement requests remain separate existing triggers.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/agentHostSessionTitleController.ts:_generateTitle / GitHub context enrichment",
+            "Operation": "Fetch bounded issue/PR reference context through the existing GitHub service before requesting a title.",
+            "Cardinality": "Up to ten deduplicated references per title request, potentially fewer after shared-service caching.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same enrichment and limits preceded the old direct utility request.",
+            "CriticalPathEffect": "Enrichment precedes title inference, but normal title generation is background work relative to chat progress."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/shared/copilotUtilityModelService.ts:utilityChatCompletion",
+            "Operation": "Delegate each eligible title completion to the temporary-session utility route.",
+            "Cardinality": "One session and one model prompt per actual Copilot title request, with shared startup and cached model lookup rather than per-reference sessions.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same title triggers issued direct CAPI utility requests without session RPCs.",
+            "CriticalPathEffect": "Delays generated-title availability, not normal chat-turn progress."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/agentHostSessionTitleController.ts:title application and persistence",
+            "Operation": "Persist the generated custom title using existing session metadata storage.",
+            "Cardinality": "Existing writes when a still-applicable title is applied, not one write per streamed token.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Generated titles were already persisted through the same controller behavior.",
+            "CriticalPathEffect": "Follows title generation; does not add a new chat-start prerequisite."
+          }
+        ],
+        "ScalingInput": "Eligible title-generation events across chats, including seed/refinement/fork/external-title triggers, not every message or every turn in the summarized conversation. At most ten unique referenced GitHub issues/PRs are enriched per request.",
+        "EffectiveConcurrency": "Existing per-key cancellation supersedes prior title generation. Different chats can generate titles concurrently. GitHub reference enrichment uses concurrent requests with an existing timeout and reference cap; shared runtime startup and model lookup coalesce as described above.",
+        "CacheBehavior": "Existing title-state checks skip already named or manually renamed chats. The runtime/account caches are shared across title requests; generated title results are not newly cached by this diff.",
+        "MechanismConfidence": "High confidence in existing trigger/cancellation behavior, bounded enrichment, background scheduling, and one-session-per-request routing.",
+        "MagnitudeUncertainty": "The number of simultaneous title events and runtime-internal setup duration are unmeasured. Removing the Copilot output-token forwarding does not itself prove realistic excess generation for these brief-title prompts.",
+        "Verdict": "No reportable regression established. No new title-trigger multiplication, per-reference model fan-out, or persistence-per-stream-chunk work was found."
+      },
+      {
+        "Scenario": "Worktree-isolated session startup and generated branch names",
+        "CriticalPath": "resolveWorkingDirectory awaits branch generation inside the existing per-repository worktree creation sequencer before directory creation, optional fetch, and git worktree add. A cold runtime can therefore affect first-worktree progress; session cleanup is not awaited there.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/shared/agentBranchNameGenerator.ts:generateBranchName",
+            "Operation": "Generate a single branch-name candidate through the shared runtime completion service.",
+            "Cardinality": "One temporary session/model request per eligible branch-generation operation.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The queue already awaited one direct CAPI branch-name completion; only the completion transport/lifecycle changes.",
+            "CriticalPathEffect": "Awaited while holding the existing per-repository worktree queue."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:branchExists / addWorktree",
+            "Operation": "Probe refs with git show-ref and create the worktree using git worktree add, including existing specialized failure retry behavior.",
+            "Cardinality": "Existing bounded collision probes, then one normal worktree-add invocation; special retries occur only on existing supported failures.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same collision-check and worktree-creation operations and ordering.",
+            "CriticalPathEffect": "These operations already precede worktree availability and remain after naming in the per-repository queue."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts:resolveWorkingDirectory",
+            "Operation": "Create the chosen worktree parent/location before git worktree creation.",
+            "Cardinality": "Per worktree creation, unchanged by the number of prompt or source files.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same directory setup occurred after direct-CAPI branch generation.",
+            "CriticalPathEffect": "Existing awaited worktree setup after branch selection."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts:resolveWorkingDirectory",
+            "Operation": "Perform the existing optional repository fetch before creating a worktree from a remote base.",
+            "Cardinality": "Conditional on existing base-branch/fetch logic, not a new request per naming session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same optional fetch behavior.",
+            "CriticalPathEffect": "Existing prerequisite for the relevant remote-base creation path."
+          }
+        ],
+        "ScalingInput": "One branch-name request per eligible worktree creation with a prompt and usable credential, not one per repository file. Existing collision checks can probe up to one hundred candidate names.",
+        "EffectiveConcurrency": "Worktree creation, including branch-name generation, is serialized per repository root. Different repositories can proceed independently. Runtime startup/model selection remain shared across these queues.",
+        "CacheBehavior": "No new branch-result cache. Warm client/model lookup avoids startup/discovery. Missing prompt or credential retains the existing no-model-generation path.",
+        "MechanismConfidence": "High confidence that naming is on the queue's critical path and that the effective concurrency is per repository, not a global serial loop or a subprocess per utility call.",
+        "MagnitudeUncertainty": "Cold runtime setup and session RPC latency are not measured, and the prevalence of a genuinely cold runtime on this path is unknown.",
+        "Verdict": "No high-confidence unintended scaling regression established. This path gains the deliberate bounded runtime setup, but naming frequency, collision limits, and git/network work are unchanged."
+      },
+      {
+        "Scenario": "Generate a commit message and commit changes",
+        "CriticalPath": "Repository/branch checks, authentication, and change collection precede one awaited message completion; the commit follows the result. Runtime session creation and inference are on the commit operation's critical path; deletion is not.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:computeSessionFileDiffs / _computeWorkingTreeDiffs / commitAll",
+            "Operation": "Collect repository status/diffs and stage/commit changes. Untracked files use the existing temporary-index path; changed submodules use existing recursive collection.",
+            "Cardinality": "Existing repository-level git operations plus work for changed submodules; commitAll normally runs git add and git commit once each. No new model call per file or submodule.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same git and filesystem-diff work before and after the old direct completion.",
+            "CriticalPathEffect": "Diff collection precedes generation; staging/commit follows generation."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/agentHostCommitOperationHandler.ts:utilityChatCompletion call",
+            "Operation": "Request the commit message through the new utility routing service and temporary runtime session for the Copilot/direct-source routes.",
+            "Cardinality": "One session and one model prompt for an eligible operation, not per changed file.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One direct CAPI utility completion was awaited at the same point.",
+            "CriticalPathEffect": "Awaited before the commit command."
+          }
+        ],
+        "ScalingInput": "One message generation per operation over an existing bounded file-summary prompt. Repository and changed-submodule sizes affect existing diff work, not the number of new completion sessions.",
+        "EffectiveConcurrency": "One completion within an individual commit operation. Other utility operations can overlap while sharing client startup/model lookup. Existing git diff collection can expand changed submodules concurrently, unchanged by this PR.",
+        "CacheBehavior": "No generated-message cache. Existing runtime/model/account caches apply across operations; git diff behavior and existing fingerprint reuse are unchanged.",
+        "MechanismConfidence": "High confidence in constant model-call cardinality and unchanged git/submodule collection, established from the handler and git-service call paths.",
+        "MagnitudeUncertainty": "Actual cold/warm completion setup duration and relative contribution versus git/inference time are unmeasured.",
+        "Verdict": "No reportable performance regression established beyond the intentional bounded transport/lifecycle change; no duplicated diff collection, per-file inference, or new serialization of unrelated commits was found."
+      },
+      {
+        "Scenario": "Prepare or create a pull request, including an optional new branch",
+        "CriticalPath": "Repository context, merge settings, and branch changes precede title/description generation during preparation. Creation may separately require one branch-name completion when creating a branch from a base branch with changes. Existing push and GitHub PR operations follow their existing ordering; supplied/prepared values avoid applicable generation paths.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/agentHostPullRequestOperationHandler.ts:_getRepositoryMergeSettings / prepare / _invoke",
+            "Operation": "Read repository merge settings and perform existing PR API/push-related work.",
+            "Cardinality": "Existing workflow-level calls to read settings and create/update the PR; not multiplied by files or temporary utility sessions.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same repository/GitHub operations and generation-skipping paths.",
+            "CriticalPathEffect": "Settings are read during preparation; PR creation and applicable remote push remain required for the selected operation."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/agentHostPullRequestOperationHandler.ts:_generateTitleAndDescription",
+            "Operation": "Generate title and description through one utility completion; branch naming uses its separate existing generation trigger when needed.",
+            "Cardinality": "One title/description session per actual generation, plus at most the distinct branch-name generation required by that workflow path; no per-file model fan-out.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same generation points awaited direct utility requests rather than runtime session RPCs.",
+            "CriticalPathEffect": "Awaited before returning generated preparation details or continuing creation that needs generated values."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:computeSessionFileDiffs / createBranch / git push helpers",
+            "Operation": "Collect branch changes and perform applicable existing branch/push commands.",
+            "Cardinality": "Repository-level operations and existing changed-submodule diff expansion; branch creation is conditional.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same git work and conditions; replacing the model transport does not add per-file subprocess calls.",
+            "CriticalPathEffect": "Existing context/change collection and branch/push prerequisites remain on their respective workflow paths."
+          }
+        ],
+        "ScalingInput": "One title/description request per generation and an optional separate branch-name request for the relevant creation path. File/conversation summaries are bounded and do not cause per-file inference.",
+        "EffectiveConcurrency": "A handler awaits each required utility result; independent operations can overlap using shared runtime startup/model lookup. Existing network/git operations retain their original ordering.",
+        "CacheBehavior": "Existing validated preparation context can skip regeneration paths. No new result cache; shared utility model/account caches apply.",
+        "MechanismConfidence": "High confidence in the separate generation triggers, bounded prompts, conditional skip paths, and unchanged repository operations.",
+        "MagnitudeUncertainty": "No timing data establishes the added session setup cost relative to model/network/git time. Runtime-internal implementation costs remain outside the inspected source.",
+        "Verdict": "No high-confidence performance bug established. The change does not add repeated title/description generation per file or unconditional regeneration of prepared/user-provided values."
+      },
+      {
+        "Scenario": "Direct BYOK utility routing, cancellation, source withdrawal, and runtime restart cleanup",
+        "CriticalPath": "Supported single-user-message requests resolve a source/model and acquire the shared runtime, validate source availability, create a minimal configured session, revalidate availability, and send one prompt. Unavailable direct sources can fall back to the existing bridge without a direct inference send. Source draining waits for completion cleanup; utility sessions do not postpone runtime restarts.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:completeWithModelSource / _run / _release",
+            "Operation": "Create a tools-disabled BYOK session, send one prompt, then disconnect/delete it; cancellation during response waiting invokes abort.",
+            "Cardinality": "One direct session per supported direct attempt and one successful endpoint inference; an unavailable-source check can stop an attempt before inference. Replacement-client cleanup is conditional on failure and client change.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Source-backed utility requests could fail closed or use an available bridge route; the direct source runtime session path did not exist.",
+            "CriticalPathEffect": "Creation and response are awaited. Cleanup is asynchronous for the result but delays release of source ownership until settled."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/agentHostUtilityModelService.ts:direct-source and bridge routing",
+            "Operation": "Send to the selected BYOK endpoint directly through the runtime or through the existing language-model bridge when applicable.",
+            "Cardinality": "One inference for a successful request. Integration coverage checks that direct success does not trigger an extra Copilot/title inference; no automatic Copilot fallback for an unavailable BYOK selection.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Direct source support was unavailable on the newly supported path; existing bridged requests already crossed their endpoint/IPC boundaries.",
+            "CriticalPathEffect": "Inference response is required for the utility result; telemetry account resolution is independent."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_requestClientRestart / _applyPendingClientRestart; src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_release",
+            "Operation": "Preserve existing chat-work restart gating while cleaning up interrupted temporary sessions using the original or replacement client.",
+            "Cardinality": "Existing restart events, plus at most the conditional replacement-client cleanup attempt per affected completion.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "There were no direct utility runtime sessions needing restart-aware ownership or deletion.",
+            "CriticalPathEffect": "Utility completions intentionally do not hold client restarts. Session cleanup remains tracked until settlement."
+          }
+        ],
+        "ScalingInput": "Active utility requests and registered source/model catalog entries. The running set scales with unfinished completion/cleanup lifetimes, rather than total successful request history.",
+        "EffectiveConcurrency": "Independent requests use independent sessions; shared startup is coalesced. Active completion/source ownership is tracked until asynchronous cleanup settles. There is no newly introduced per-file request loop or global utility serialization.",
+        "CacheBehavior": "Provider registration/credentials are reread to detect withdrawal or replacement rather than shadow-cached. Copilot utility model selection has the bounded client/account cache; source requests use their selected source configuration. Completion sessions are filtered from discovery while tracked.",
+        "MechanismConfidence": "High confidence in the direct/bridge routing, single successful inference, source revalidation, bounded model cache, and finally-based tracking cleanup. Lower confidence in uninspected dependency internals is not used to invent a leak.",
+        "MagnitudeUncertainty": "SDK-internal cancellation/session-persistence semantics and rare cleanup-failure duration are not established. Continued creation after cancellation was considered, but no concrete introduced runaway workload or retained-history mechanism was proven.",
+        "Verdict": "No high-confidence performance regression established. Successful requests have explicit cleanup and bounded host cache ownership; speculative runtime-side leaks, repeated inference, or failure-driven process storms are not supported by the inspected evidence."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across the complete 56-file inventory and all diff pages against base c2887ab8e38975d46c9048f050ec5bf2a3152732. Traced utility callers, shared runtime startup, caches, request/session cardinality, per-repository sequencing, direct-source/bridge routing, telemetry, cancellation, and cleanup. No actionable high-confidence diff-introduced performance finding or concrete performance-regression fix was established. Static read-only review; runtime dependency internals and measured cold/warm timings remain limitations."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-03T11:59:54.169497791Z",
+    "CompletedAt": "2026-12-03T12:05:24.407321914Z",
+    "WallClockMilliseconds": 330237,
+    "ModelCalls": 13,
+    "InputTokens": 1469208,
+    "OutputTokens": 13854,
+    "TotalTokens": 1483062,
+    "ReasoningTokens": 4094,
+    "CacheReadTokens": 1161533,
+    "CacheWriteTokens": 307636,
+    "APIDurationMilliseconds": 264159,
+    "ToolCalls": 113,
+    "NanoAIUnits": 25815380000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1161533,
+      "cache_write": 307636,
+      "input": 39,
+      "output": 13854
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
