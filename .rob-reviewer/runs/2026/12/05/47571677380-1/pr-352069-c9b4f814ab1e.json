@@ -1,0 +1,252 @@
+{
+  "PullRequest": {
+    "Number": 352069,
+    "Title": "Fix Chat: Restore to Last Checkpoint command",
+    "Body": "Fixes #352034\n\n## What changes\n\n**Chat: Restore to Last Checkpoint** (`workbench.action.chat.restoreLastCheckpoint`) did nothing, and it was missing from the Command Palette when chat is in the sidebar or the Agents window.\n\n- **Before:** running the command after two turns did nothing. Screen readers heard \"There is no checkpoint to restore.\"\n- **After:** the first run restores the workspace and chat to before the last request, using the same confirmation as the per-request **Restore Checkpoint** button. Each later run steps back one more request. Once nothing is left to restore, the command announces that there is no checkpoint.\n\nThe command now appears in the Command Palette wherever chat is enabled and checkpoints are turned on (excluding read-only or non-agent-host locked chat editors). If the target chat is hidden, the command reveals it before restoring. If it can't run (no chat session, or a read-only or locked sidebar session), it announces why to screen readers instead of failing silently.\n\n## How\n\n- **Choosing the target.** The command used to read `chatModel.checkpoint`, which only exists in memory, is only set after a restore, and is cleared when a prompt is sent, on reload and on Redo. It now steps back from whichever is earlier: that checkpoint, or the first request the editing session has already rolled back (`shouldBeRemovedOnSend`, which is persisted). So it keeps working after a reload or Redo instead of restoring an already rolled-back request again. If a request is being edited inline, that edit is finished first, because starting an edit selects a checkpoint without restoring files.\n- **Palette precondition.** The palette checks preconditions against the active editor's context key service, where `inChat` is always false when chat is in a view. The precondition drops `inChat` while keeping `ChatContextKeys.enabled`, `chat.checkpoints.enabled`, and the `readOnly` / `lockedToCodingAgent` guards (which still apply in chat editors). Because those editor-context guards default to false for sidebar chats, `run` also checks `widget.isReadOnly` and `widget.isLockedToCodingAgent` (exposed on `IChatWidget`) directly against the target widget.\n- **Restoring the prompt.** The command used to put the prompt into the input before confirmation, so cancelling left it behind. The prompt and its attachments now go into the main input only after confirmation, the same way the per-request restore does it. That happens only when the input is empty, or when it still holds the prompt and attachments put there by the previous restore, unchanged. The prompt is only restored if the widget still shows the same session.\n- **Cancel and failure.** On cancel, or when the restore throws, the previous checkpoint is put back only if the editing session didn't move past the target and no other action changed the checkpoint meanwhile. A failure before any file is written, such as unsaved changes in an affected file, lets a retry target the same request. A partial failure, where some files were already restored, keeps the new checkpoint so the transcript matches the files. The error is still shown.\n\n## Manual validation\n\nTested in Code OSS built from the first commit, with a Copilot agent-host chat in the sidebar and in an editor tab. The scenario used two turns that each added a line to a file.\n- The command appears in the palette from the sidebar. Running it once rolls back the file and the last turn and puts its prompt in the input. A second run walks back to before the first turn. A third run does nothing.\n- Cancelling the dialog leaves the file, transcript and an unsent draft unchanged. Confirming while a draft exists keeps the draft.\n- The per-request **Restore Checkpoint** button still works, and the command then steps back from where that button left the checkpoint.\n\nThe handling for reloads, hidden chats, failed restores and changed restored prompts in the follow-up commits is covered by unit tests but has not been validated by hand.",
+    "URL": "https://github.com/microsoft/vscode/pull/352069",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "amunger",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "1f698dfc5d9682fa6c7926121065caf8367f8a40",
+    "HeadRef": "agents/fix-chat-restore-last-checkpoint",
+    "HeadSHA": "c9b4f814ab1ecd1f2ebc0627dbba9010e6f22c92",
+    "CreatedAt": "2026-12-04T20:42:24Z",
+    "UpdatedAt": "2026-12-04T22:32:17Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "eager-work",
+      "boundary-fanout",
+      "missing-coalescing",
+      "synchronous-ui-work",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "serialization-allocation",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Restore the latest checkpoint in a visible local chat, then step backward again, including after reload or Redo.",
+        "CriticalPath": "Read the existing chat model, scan loaded requests for the rollback boundary, set the selected checkpoint, obtain optional confirmation, cancel any active request, and await snapshot restoration before restoring the input. No session loading is initiated by getSession.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/browser/chatEditing/chatEditingCheckpointTimelineImpl.ts:_applyFileSystemOperations; src/vs/workbench/contrib/chat/browser/chatEditing/chatEditingSession.ts:_getTimelineDelegate",
+            "Operation": "Apply required create/delete operations through bulk edits and restore reconstructed contents through existing modified-file entries.",
+            "Cardinality": "Structural operations are applied once per crossed structural operation; text/notebook edits are collected in a ResourceSet, yielding one content reconstruction per distinct surviving resource rather than per edit or transcript turn.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same restore helper and timeline/delegate performed these operations when the command had an in-memory checkpoint or when using the per-request restore. Without an in-memory checkpoint the old last-checkpoint command returned without restoring; the PR makes the requested restore functional, without changing backend operation cardinality.",
+            "CriticalPathEffect": "Filesystem operations and content reconstruction must finish before restoreSnapshot resolves."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/workbench/contrib/chat/common/chatService/chatServiceImpl.ts:cancelCurrentRequest",
+            "Operation": "Cancel the current request and await its response completion with a one-second timeout.",
+            "Cardinality": "One cancellation attempt per confirmed restore; with no pending request this is a local no-op. No cancellation is performed for a canceled confirmation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The restore confirmation helper already awaited this exact cancellation path.",
+            "CriticalPathEffect": "Precedes filesystem restoration; waiting is bounded by the existing timeout."
+          }
+        ],
+        "ScalingInput": "Loaded conversation length N (for example, tens to hundreds of turns), crossed timeline operations K, distinct surviving affected file/notebook resources F, and their content sizes. Each invocation selects one preceding request, not every request in the conversation.",
+        "EffectiveConcurrency": "The action awaits confirmation, cancellation, snapshot restoration, then input restoration in sequence. Existing timeline structural operations are serial; content reconstruction uses Promise.all across deduplicated resources. No new per-resource scheduling or global limiter changes.",
+        "CacheBehavior": "getSession is an in-memory lookup and getRequests returns the existing array. Timeline baselines and operations belong to the editing session and are reused; reload hydration is not introduced by this command. The new persisted-disablement check selects the preceding active request rather than introducing a cache or forcing session reload.",
+        "MechanismConfidence": "High: changed target selection and the full restore-helper/timeline/delegate call path were inspected.",
+        "MagnitudeUncertainty": "No timings or profiles are available; content size, number of structural operations, and remote filesystem latency determine restoration duration.",
+        "Verdict": "No reportable regression. New request scans are linear work on an explicit command and accompany already collection-wide checkpoint bookkeeping. Required snapshot work is not multiplied or moved onto startup/input/render event paths."
+      },
+      {
+        "Scenario": "Restore a checkpoint in an agent-host chat or Agents window, including a cold turn changeset and successive backward restores.",
+        "CriticalPath": "The common confirmation/cancellation helper awaits AgentHostSnapshotController.restoreSnapshot. Its sequencer resolves crossed checkpoints, prepares review state, checks dirty resources, restores files, and updates the cursor before the main input is restored.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts:_resolveTurnFileEdits",
+            "Operation": "Acquire a changeset subscription, optionally refresh it, and await authoritative Ready state.",
+            "Cardinality": "At most one resolution invocation per crossed checkpoint whose turnEditsResolved flag is false, not per file. Subscription/refresh calls depend on the existing connection implementation. Successful resolution sets the flag; failed or unavailable resolution can be retried.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Existing AgentHostSnapshotController.restoreSnapshot, used by per-request restore and by the old command when a checkpoint existed, made the same calls. The PR changes selection, not changeset resolution or refresh frequency per restored checkpoint.",
+            "CriticalPathEffect": "All crossed checkpoint edit resolution completes before review preparation and file writes; resolution has an existing 30-second cancellation timeout."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSnapshotController.ts:_writeCheckpointContent and _writeCheckpointFile",
+            "Operation": "Read checkpoint content and current destination content, then write only if different; delete or move files for structural changes.",
+            "Cardinality": "For a normal Edit/Delete restoration with before content, two reads and at most one write per net file edit in each crossed checkpoint. Create undo deletes once; renames use their existing bounded checks/move/write sequence. Operations are not issued per tool call after merging.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same controller already restored these files with identical deduplication and content-equality checks.",
+            "CriticalPathEffect": "File operations must settle before the cursor is committed and restoreSnapshot completes. Agent-host content reads may cross the existing host transport."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCheckpointReview.ts:prepareRestore and _isContinuous",
+            "Operation": "Compare affected checkpoint content against review baselines, and compare adjacent snapshots when verifying deletion chains.",
+            "Cardinality": "Two reads per eligible affected review-file comparison; additional pairs only for applicable deletion-chain links with unequal snapshot URIs. Unaffected review files are skipped. No reads occur for absent review sources.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "This exact preparation path already ran for agent-host snapshot restore. No new review source registration or comparison loop is added.",
+            "CriticalPathEffect": "Review preparation precedes file restoration; existing source readiness waits run concurrently and are bounded by 30 seconds."
+          }
+        ],
+        "ScalingInput": "Crossed checkpoints C and net distinct file edits F_c within each checkpoint. Ordinary successful successive invocations cross one additional request each. Tool-call edits touching the same file within a request are merged before writing.",
+        "EffectiveConcurrency": "A per-controller undo/redo Sequencer serializes snapshot operations. Crossed checkpoint edit resolution uses Promise.all; checkpoints are written sequentially, with merged file edits concurrent within each checkpoint. Review sources wait concurrently, while eligible review-file comparisons are sequential with paired reads concurrent. These arrangements predate the PR.",
+        "CacheBehavior": "Successfully resolved turn edits are cached on each checkpoint. The resolver's subscription reference, timeout, and cancellation source are released in finally. Snapshot byte reads are not newly cached; unchanged file content avoids writes. New code adds no long-lived cache or listener.",
+        "MechanismConfidence": "High: controller, turn resolver, review preparation, deduplication, equality checks, and resource disposal were inspected.",
+        "MagnitudeUncertainty": "Provider/transport latency, snapshot sizes, and review-source availability vary; no durations were measured.",
+        "Verdict": "No reportable regression. The PR enables intended restoration and chooses the preceding boundary; it does not add per-file changeset calls, defeat successful checkpoint caching, increase backend concurrency, or introduce new subprocess calls."
+      },
+      {
+        "Scenario": "Invoke Restore to Last Checkpoint from the Command Palette while the target chat is hidden, optionally with a request being edited inline.",
+        "CriticalPath": "An existing widget with an existing editing-session model is required. Hidden widgets are revealed before boundary selection and confirmation. Inline editing is finished once, disposing the inline input and resetting editing state, before selecting the restore target.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/workbench/contrib/chat/browser/widget/chatWidgetService.ts:reveal and revealSessionIfAlreadyOpen; src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewHostService.ts:ChatViewPaneHost.revealIfShowing",
+            "Operation": "Reveal/focus an already shown chat host or open the existing chat editor; await cross-window focus transfer when necessary.",
+            "Cardinality": "One successful existing host/editor reveal for the selected widget. Fallback can open its view if no existing-session reveal succeeds; this does not load every session.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The old last-checkpoint command did not explicitly reveal a hidden target before attempting restoration.",
+            "CriticalPathEffect": "Newly awaited before any rollback, deliberately ensuring that the user can see the session being restored."
+          },
+          {
+            "Kind": "rendering",
+            "Location": "src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts:finishedEditing",
+            "Operation": "Dispose inline editing UI, clear editing-owned disposables, and refresh transcript/input editing state.",
+            "Cardinality": "Once only if the selected widget is actively editing a request.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The old command retained the inline-edit checkpoint selection and did not finish editing before restoration.",
+            "CriticalPathEffect": "Synchronous cleanup before the restore boundary is selected; no work is scheduled for widgets not editing."
+          }
+        ],
+        "ScalingInput": "One target widget/session per invocation; existing editor groups/editors searched during reveal and the loaded transcript rendered by that widget. There is no loop revealing every chat session.",
+        "EffectiveConcurrency": "Single reveal is awaited, followed by one conditional editing cleanup and then the normal restore path. Existing cross-window focus wait is not multiplied across sessions.",
+        "CacheBehavior": "The action does not acquire a new session or trigger a cold session load: getSession must already return an editing model. Reveal prefers an already open host/editor. Subsequent invocations skip reveal once visible. Inline editor resources are disposed rather than retained.",
+        "MechanismConfidence": "High for the new placement and one-widget cardinality; actual render duration depends on existing host/editor behavior.",
+        "MagnitudeUncertainty": "Reveal/render and cross-window focus latency were not measured. The diff's intent requires visibility before restoration; no independent avoidable scaling regression was established.",
+        "Verdict": "No reportable regression. This is a deliberate visibility/cleanup ordering change on an explicit user command, not eager startup initialization or repeated hidden-widget construction."
+      },
+      {
+        "Scenario": "Restore the prompt and user attachments after successful last-checkpoint, per-request Restore Checkpoint, or Start Over; preserve a user draft or replace an unchanged previous restore.",
+        "CriticalPath": "After confirmed filesystem restoration and the same-session check, compare the main input with the replaceable prompt, set text, and await attachment restoration if needed. A nonreplaceable draft returns without image I/O.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts:restoreAttachments",
+            "Operation": "Refetch binary data for missing-value image attachments with local URI references.",
+            "Cardinality": "One read per missing-value referenced local image entry, not per ordinary file attachment. Image entries already containing binary data need no read.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The old last-checkpoint command restored only prompt text, without attachment restoration. Per-request Restore Checkpoint and Start Over already called this same attachment helper once after successful confirmation.",
+            "CriticalPathEffect": "Input restoration and command completion await all required reads and image transformations; workspace rollback has already finished."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/webContentExtractor/electron-browser/webContentExtractorService.ts:registerSharedProcessRemoteService; src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts:restoreAttachments",
+            "Operation": "Read missing referenced HTTP images through the shared-process extractor service.",
+            "Cardinality": "One shared-service call per missing-value HTTP image entry; no calls for nonimage attachments or images with values.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "New for the formerly text-only last-checkpoint command; unchanged for the two existing per-request actions.",
+            "CriticalPathEffect": "Awaited only when restoring the selected request's attachments after successful restore."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/webContentExtractor/node/sharedWebContentExtractorService.ts:readImageWithMetadata",
+            "Operation": "Fetch the HTTP image and buffer its response body.",
+            "Cardinality": "One fetch per missing-value HTTP image entry. This service has no image cache or in-flight coalescing; ordinary attachment IDs do not cause network work.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same fetch behavior already backed attachment restoration in existing restore/history actions; the last-checkpoint command previously did not restore attachments.",
+            "CriticalPathEffect": "Required image fetch precedes attachment-model replacement; workspace rollback does not wait for these fetches before completing."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/browser/chatImageUtils.ts:resizeImage",
+            "Operation": "Decode missing fetched image data and optionally resize using canvas, encode a blob, and produce an output byte array; pasted image data bypasses resizing.",
+            "Cardinality": "At most one transformation per fetched nonpasted image entry; attachments with binary values bypass this branch.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Identical transformation already ran for per-request restore and Start Over. The PR reuses it for the newly restored attachment behavior of the last-checkpoint command.",
+            "CriticalPathEffect": "Awaited before committing restored attachments."
+          }
+        ],
+        "ScalingInput": "User attachments A in one selected request, with M image attachments lacking binary values and having URI references; M is a subset of A. Image byte size and pixel dimensions determine transfer/decode/resize cost.",
+        "EffectiveConcurrency": "Existing restoreAttachments uses Promise.all over attachments; each missing image fetch then transforms sequentially. The PR invokes the helper once for a selected request, not once per conversation turn; an unchanged restore with zero new attachments only clears context.",
+        "CacheBehavior": "Attachment binary presence is the fast path. Current input and prior-request attachment IDs are compared without cloning attachment payloads. No cache is added, disabled, or given a longer lifecycle. Restored context replaces the attachment model instead of accumulating every prior request's attachments.",
+        "MechanismConfidence": "High: draft gating, attachment filtering, image-value fast path, shared-process registration, fetch implementation, and image transformation were inspected.",
+        "MagnitudeUncertainty": "Attachment counts, remote-image latency, and image sizes vary. New image work implements requested attachment restoration, with no evidence of increased multiplicity beyond necessary input attachments.",
+        "Verdict": "No reportable regression. Existing per-request actions retain their boundary-call counts. Added attachment work for the last-checkpoint command is bounded to the selected prompt and gated by successful confirmation and draft preservation; no independent unnecessary fan-out or retention was established."
+      },
+      {
+        "Scenario": "Cancel confirmation, encounter a pre-write or partial restore failure, or invoke the command with no eligible session/checkpoint.",
+        "CriticalPath": "Unavailable sessions exit after local guards. Confirmation cancellation conditionally restores the previous checkpoint and exits before cancellation/snapshot/image work. Restore errors conditionally roll back only the local checkpoint; partially moved files preserve the target checkpoint.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/browser/chatEditing/chatEditingActions.ts:rollBackCheckpoint and restoreSnapshotWithConfirmationByRequestId",
+            "Operation": "Only the previously traced snapshot backend performs filesystem work on a confirmed attempt; the new rollback closure changes chat-model state without issuing a second snapshot restore.",
+            "Cardinality": "Zero snapshot/image operations on confirmation cancellation or no eligible checkpoint. At most one restoreSnapshot invocation per confirmed attempt, including failures.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Cancellation also exited before filesystem restoration. Confirmed failures originated from the same backend; the new local state repair does not duplicate its boundary calls.",
+            "CriticalPathEffect": "Failures propagate after local checkpoint-state repair; no retry or compensating filesystem restoration is added."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/browser/chatEditing/chatEditingActions.ts:restoreSnapshotWithConfirmationByRequestId configurationService.updateValue",
+            "Operation": "Persist the existing 'Don't ask again' preference if the confirmation checkbox is checked.",
+            "Cardinality": "One configuration update only when the user selects the checkbox; no update on cancellation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The confirmation helper already performed this conditional configuration write.",
+            "CriticalPathEffect": "Existing update is awaited before active-request cancellation and snapshot restore."
+          }
+        ],
+        "ScalingInput": "One action invocation, loaded request count N for local checkpoint bookkeeping, and any already-started backend restore work. A retry is a separate user invocation, not an automatic loop.",
+        "EffectiveConcurrency": "No automatic retries. Agent-host backend restores remain sequenced per controller. Local checkpoint rollback is synchronous and does not enqueue another I/O operation.",
+        "CacheBehavior": "No new failure cache or persistent collection. Rollback closures retain existing model/request references only for the async invocation. Agent-host successful resolution flags remain usable on retry; failed resolution behavior is unchanged. Images are not fetched on cancel or a restore error.",
+        "MechanismConfidence": "High: cancel/error branches, the checkpoint rollback closure, tests for pre-write and partial failures, and backend call ordering were inspected.",
+        "MagnitudeUncertainty": "Failure prevalence and backend timeout duration are unmeasured; no changed retry amplification or additional boundary calls exist.",
+        "Verdict": "No reportable regression. State rollback is correctness bookkeeping, not repeated expensive restoration; failure/cancellation introduces no retained owner, retry loop, or additional I/O."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all four changed files and every diff page against base 1f698dfc5d9682fa6c7926121065caf8367f8a40. Traced local and agent-host restoration, hidden-widget reveal, inline-edit cleanup, prompt/image restoration, and cancellation/failure paths, including caches, grouping, concurrency, and before/after boundary counts. No high-confidence diff-introduced performance regression was established, so no findings were submitted. The change repairs command behavior; no concrete performance-regression fix with qualifying provenance was established. Static read-only analysis; no runtime profiling."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-05T21:45:35.569230786Z",
+    "CompletedAt": "2026-12-05T21:48:31.851346387Z",
+    "WallClockMilliseconds": 176282,
+    "ModelCalls": 12,
+    "InputTokens": 511752,
+    "OutputTokens": 7840,
+    "TotalTokens": 519592,
+    "ReasoningTokens": 1628,
+    "CacheReadTokens": 435839,
+    "CacheWriteTokens": 75877,
+    "APIDurationMilliseconds": 149525,
+    "ToolCalls": 53,
+    "NanoAIUnits": 31174840000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 435839,
+      "cache_write": 75877,
+      "input": 36,
+      "output": 7840
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
