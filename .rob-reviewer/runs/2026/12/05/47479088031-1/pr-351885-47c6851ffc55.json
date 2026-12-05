@@ -1,0 +1,285 @@
+{
+  "PullRequest": {
+    "Number": 351885,
+    "Title": "agentHost: enforce managed-settings harness availability on the host",
+    "Body": "Fixes #351372\n\nEnterprise managed settings can make the third-party harnesses (Claude and Codex) unavailable, but only the VS Code client evaluated that, through the `Claude3PIntegration`/`Codex3PIntegration` policies. A standalone `code agent host` that VS Code connects to never got the decision, so connected clients still offered Claude and Codex.\n\n**What changes**\n- The Copilot agent resolves the account's managed settings through the Copilot runtime (`managedSettings.resolve`, including device policy when signed out) and computes harness denials with the same logic the client used (`isThirdPartyHarnessDeniedByManagedSettings`).\n- `IAgentHostManagedSettingsService` now exposes a single `policy` snapshot (`permissions` + `deniedHarnesses`) and a fail-closed `resolve()`. Permissions still come from the existing client push for now; the Copilot agent is the producer for harness denials.\n- The host stops advertising denied harnesses in root state, so every client is covered, including remote ones. New Claude/Codex sessions and peer chats wait for a current resolution and are refused if policy is denied or can't be determined. Existing conversations are untouched.\n- Policy is resolved lazily (no runtime start just for policy), on a new GitHub token, and after a Copilot client restart once policy is in use.\n- The client's harness policy callback keeps only the `chat_preview_features_enabled` entitlement; device policy and the user setting are unchanged.\n\n**Dependency:** reading `vscode.allowedHarnesses` / `vscode.temporaryAllowLocalHarness` requires github/copilot-agent-runtime#50184 (preserves undeclared `vscode` keys). With the currently bundled SDK, those keys are stripped, so a governed account loses both harnesses even when the list permits one. This PR should merge together with, or after, the SDK bump that includes that change.\n\n**How to test**\n- Unit tests: `./scripts/test.sh --runGlob 'vs/{platform/agentHost,platform/policy,workbench/services/policies}/test/**/*.test.js'` → 19,679 passing; the only failure is the existing `Mission Control projects › GitHub SSH and scp URLs…` timeout, which also fails on `main`.\n- `pnpm run typecheck-client` and `oxlint` on the changed files pass.\n- Manual, Agents window: served `{\"permissions\":{\"deny\":[\"shell(rm)\"]},\"vscode\":{\"allowedHarnesses\":[\"claude\"]}}` from a local proxy (`COPILOT_DEBUG_GITHUB_API_URL`) and pointed `chat.agentHost.copilot.runtimePath` at a runtime built from `sdk-2.0.7-preview.2` plus the runtime PR. The session-type picker offers Copilot and Claude, not Codex. With the bundled runtime it offers only Copilot.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/351885",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "connor4312",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "c5d8149760fba8b077b1f757ddc77e32e775efe0",
+    "HeadRef": "connor4312/agent-host-harness-policy",
+    "HeadSHA": "47c6851ffc554770134aaca56045ce3903132f3f",
+    "CreatedAt": "2026-12-03T23:38:35Z",
+    "UpdatedAt": "2026-12-03T23:48:23Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-2138D8C25FEF",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/policy/common/copilotManagedSettings.ts",
+      "Side": "RIGHT",
+      "Line": 534,
+      "Severity": "medium",
+      "Confidence": 0.94,
+      "ConfidenceRationale": "The removed client denial directly controls the starter environment and provider-registration gate. Claude's constructor and authentication paths explicitly start catalog refreshes, and native enumeration opens and closes a subprocess. Host policy filtering affects advertising and creation only; it does not gate those refreshes. The cost is statically established, while subprocess duration and the prevalence of cached SDKs are unmeasured.",
+      "PerformanceCategory": "subprocess",
+      "MechanismFamily": "eager-work",
+      "PerformanceResource": "Claude SDK catalog-enumeration subprocesses, their startup CPU/transient memory, and background catalog requests",
+      "PerformanceScaling": "One native query per Claude constructor bootstrap plus one per changed-token authentication, per host with a local SDK; each refresh's account and model reads share that one subprocess. Duplicate unchanged tokens short-circuit, absent SDKs skip native enumeration, and idle periodic ticks do not refresh unused providers.",
+      "PerformanceOutcome": "Unnecessary subprocess startup, CPU work and transient memory pressure during host startup and credential rotation for a hidden, unusable provider.",
+      "ChangeCausality": "materially-amplified",
+      "PreviousBehavior": "For a governed local account with preview features allowed, no allowedHarnesses exception, no inherited enablement override, and default provider settings, the client policy disabled Claude before host registration. No Claude catalog subprocess or Claude authentication proxy was started.",
+      "ChangedBehavior": "The same account now registers Claude even when the host subsequently denies it. ClaudeAgent's constructor queues _startModelRefresh (claudeAgent.ts:692), and authenticate starts another refresh for each changed GitHub token (883). Neither path consults the host denial.",
+      "CausalDiffEvidence": "thirdPartyAgentEnabledValue now returns false only for the preview entitlement, removing the managedSettingsActive/temporaryAllowLocalHarness denial that previously made Claude3PIntegration false. The changed configuration uses this callback; nodeAgentHostStarter.ts:112 and buildAgentSdkEnv forward that effective value to agentHostMain.ts:262-263, which now registers Claude for governed accounts. The new agentSideEffects.ts:615-617 filtering merely hides the registered provider.",
+      "Title": "Defer background catalog work for policy-denied harnesses",
+      "Impact": "A governed user with the Claude SDK already cached pays for a native Claude subprocess at host startup and again on changed-token authentication despite Claude being unavailable and having no active conversation. This adds avoidable CPU and transient memory pressure alongside usable-provider startup, plus catalog network traffic and an unused proxy listener.",
+      "Evidence": "claudeAgent.ts:942-953 checks only SDK availability before _fetchNativeModels. At 1009-1028, native enumeration calls sdkService.query, sends accountInfo/supportedModels control requests, then closes the subprocess. claudeAgentSdkService.ts:183-191 treats a cached SDK as available, and its query wrapper delegates to sdk.query at 210-212. AgentHostAuthenticationService.replay and credential routing use registered providers' getProtectedResources, independently of root advertising. CopilotApiService.models at 591-618 performs an actual GET /models rather than caching the catalog. The periodic scheduler is activity-gated, so this finding does not claim recurring idle timer work.",
+      "Recommendation": "Keep providers registered for existing-chat routing, but defer catalog enumeration and eager authentication/proxy setup until policy permits the harness or an existing conversation actually needs it. Apply the host policy to these background activation paths, not only advertising and new-chat creation."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "repeated-work",
+      "boundary-fanout",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "serialization-allocation",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Start a local or standalone agent host and advertise available harnesses",
+        "CriticalPath": "Host service composition and provider registration precede IPC readiness. Claude constructor catalog refresh runs asynchronously off that registration stack; discovery waits for startup settlement. The new managed policy source is installed lazily and advertising initially uses its last-known snapshot without awaiting runtime policy.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_fetchNativeModels, lines 1009-1028",
+            "Operation": "Open a throwaway Claude SDK query, request account/model information, and close its subprocess.",
+            "Cardinality": "One native enumeration for constructor bootstrap when the SDK is already local, and another for changed-token authentication; accountInfo and supportedModels share one query. Missing SDKs skip this operation. Idle scheduler ticks do not refresh unused providers.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Actual Electron and server starters already registered Claude independently of renderer AccountPolicyService; the same constructor and authentication enumeration paths existed before this diff.",
+            "CriticalPathEffect": "Asynchronous startup resource use, not an await before host IPC readiness."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_fetchProxyModels; src/vs/platform/agentHost/node/shared/copilotApiService.ts:models",
+            "Operation": "Fetch the Claude-family model catalog through GET /models.",
+            "Cardinality": "One GET per credential-triggered Claude refresh, not per model; account discovery is cached/shared per token, but the catalog method makes a request on each invocation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Registered Claude providers already received authentication replay and credential changes, so this network path was already reached.",
+            "CriticalPathEffect": "Catalog publication awaits the response; host channel registration does not."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/agentSideEffects.ts:_publishAgentInfos",
+            "Operation": "Dispatch RootAgentsChanged after reconstructing and comparing provider descriptors/model lists.",
+            "Cardinality": "At most one root action per effective descriptor change, then existing client transport fan-out; equal lists suppress dispatch. Provider count is small, and the new denied set contains at most Claude and Codex.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Descriptor reconstruction, deep comparison, and root dispatch existed already. The diff adds filtering and observation of the policy snapshot, not a new remote per-model operation.",
+            "CriticalPathEffect": "Synchronous descriptor reconstruction during observable publication, with no new service/network reads."
+          }
+        ],
+        "ScalingInput": "Small registered-provider collection, model lists, host launches and distinct credential changes; no per-model subprocess multiplication.",
+        "EffectiveConcurrency": "Provider registration is synchronous; constructor catalog refresh is queued. Native/proxy model halves run in parallel, and their control reads share one subprocess. Authentication fans out across registered providers. Idle model refresh is activity-gated.",
+        "CacheBehavior": "Harness policy has no initial eager query. Denial snapshots compare equal sets before publication. Local SDK availability gates native enumeration; SDK module loading is reused. Catalog queries are pre-existing. Native device policies/user settings remain independent from the removed account callback.",
+        "MechanismConfidence": "High confidence that the suspected registration amplification is absent: explicit main-process documentation says AccountPolicyService is unavailable, and the server composition supplies NullPolicyService to the Node starter.",
+        "MagnitudeUncertainty": "Pre-existing SDK startup cost and catalog sizes are unmeasured, but they cannot substantiate PR causality.",
+        "Verdict": "No regression. The submitted startup candidate is disproved and must be withdrawn; host registration was not governed by the old renderer account callback on the traced product paths."
+      },
+      {
+        "Scenario": "Create the first Claude/Codex session or peer chat, including signed-out device-policy resolution",
+        "CriticalPath": "AgentService._createSession and _createChatWithReservations await _assertHarnessCreationPolicy before provider creation and new chat storage publication. A cold cache waits for the shared Copilot client and one managed-settings resolution; warm successful policy resolves without another RPC.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_resolveHarnessPolicy -\u003e _ensureClientOnce, RuntimeConnection.forSpawnedStdio/client.start",
+            "Operation": "Start the shared Copilot runtime when no client exists, in order to use its authoritative managed-settings RPC.",
+            "Cardinality": "One shared client start per host/client generation, coalesced through _ensureClientHealing and _clientStarting; not one runtime per requested chat.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Third-party creation did not require the Copilot client for host authorization. An authenticated host may already have started it through the existing model refresh path.",
+            "CriticalPathEffect": "Cold third-party creation now waits for runtime startup."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClientOnce; src/vs/platform/agentHost/node/copilot/copilotRuntimePaths.ts:resolveCopilotRuntimePaths",
+            "Operation": "Resolve SDK/runtime paths and certificates/startup assets before starting the runtime.",
+            "Cardinality": "One startup asset resolution per new shared client; normal package lookup uses one realpath and five parallel existence checks per attempted platform package. Optional configured runtime and certificate work adds bounded startup operations.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These existing startup operations were not required on the unauthenticated third-party creation path; they are newly reachable there through the policy check.",
+            "CriticalPathEffect": "Cold policy creation waits for startup asset completion; warm client reuse avoids it."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotManagedSettings.ts:resolveCopilotManagedSettings; copilotAgent.ts:_queryHarnessDenials",
+            "Operation": "Invoke client.rpc.managedSettings.resolve with clientName and the current GitHub token, or no token for device policy.",
+            "Cardinality": "One cold query shared across both harnesses and all concurrent creations for the same successful credential/client state; zero subsequent RPCs while the success cache remains valid. Failed requests clear the denial cache and later attempts retry.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The host performed no authoritative managed-settings query for third-party creation.",
+            "CriticalPathEffect": "Authorization waits for its result, with the existing 30-second resolver timeout; provider creation is downstream."
+          }
+        ],
+        "ScalingInput": "Concurrent creation attempts share a single host policy key, not one key per chat, repository, or harness. Raw settings size controls one normalization/governance scan per cache miss.",
+        "EffectiveConcurrency": "Shared client startup and shared denial promise bound concurrent creation fan-out to one query. Explicit session identities have per-session sequencing; independent sessions may wait concurrently on the same query. No global per-chat boundary burst is introduced.",
+        "CacheBehavior": "Successful denial promises remain cached until credentials, account, endpoint, client or shutdown invalidation. Empty successful denials are cached. Rejections clear the cache. Currentness is checked before publication, and the resolver shares in-flight requests by RPC object/token/workingDirectory.",
+        "MechanismConfidence": "High confidence in the new awaited cold path and its coalescing, established by the changed assertions, resolver implementation and added demand-resolution tests.",
+        "MagnitudeUncertainty": "Runtime startup latency and SDK-internal device/filesystem/server-policy operations are not measured or fully visible. Their exact internal call count cannot be inferred from the host RPC.",
+        "Verdict": "Intentional fail-closed authorization boundary with bounded shared acquisition, rather than an actionable avoidable performance regression. No narrower authoritative runtime API was established."
+      },
+      {
+        "Scenario": "Apply a changed GitHub token or restart a Copilot runtime after harness policy is in use",
+        "CriticalPath": "Authentication serializes Copilot credential updates. Harness refresh is fire-and-forget; authentication still awaits existing SKU/local-account operations. Third-party creation joins any pending harness refresh. Runtime-start publication invokes another refresh only after policy has been requested.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_applyGitHubToken, _refreshHarnessPolicy, _queryHarnessDenials; copilotManagedSettings.ts:resolve",
+            "Operation": "Re-resolve authoritative host harness policy for the new credential/client generation.",
+            "Cardinality": "One harness-denial query per successful invalidated state, shared by concurrent callers. Existing model-policy/computer-use queries coalesce only while an identical RPC/token request is pending; a later model-policy read can issue a separate RPC after the harness query settles.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Existing token/model refresh already acquired the shared client and resolved model policy; the new harness refresh adds an earlier policy consumer and can add a second sequential RPC.",
+            "CriticalPathEffect": "Refresh does not block authentication completion; a new third-party conversation waits for current policy."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_requestClientRestart, _stopClient, _ensureClientOnce",
+            "Operation": "Stop/recreate the shared runtime when startup configuration or credential mode requires it.",
+            "Cardinality": "Shared restart/start sequence, with existing bounded startup retry handling. Ordinary token updates do not spawn one process per session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Credential-mode/enterprise-host/config changes already restarted the client, and scheduled model refresh already reacquired it.",
+            "CriticalPathEffect": "Client users wait for an existing required restart; the new harness read follows the ready client and does not force a separate restart."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_resolveCopilotSku, _updateLocalModelAccount, _refreshModels",
+            "Operation": "Resolve account discovery and model catalog using the updated credential.",
+            "Cardinality": "Existing account discovery cache is credential-scoped; model lifecycle triggers are scheduled/coalesced onto the next task. No added per-model or per-live-chat catalog call from harness publication.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same account and model updates ran after credential changes before the diff.",
+            "CriticalPathEffect": "SKU/local-account operations can block authentication as before; catalog refresh remains asynchronous."
+          }
+        ],
+        "ScalingInput": "Distinct credential and client generations, not session count. Harness set cardinality is at most two; independent scopes may have pre-existing model queries.",
+        "EffectiveConcurrency": "Authentication sequencer orders Copilot credentials; other providers receive authentication in parallel as before. One shared denial promise coalesces refresh/creation. There is no new per-live-session managed-policy loop.",
+        "CacheBehavior": "Identical tokens short-circuit and preserve cached harness results. Changed tokens invalidate both success and in-flight generation state. Startup refresh and waiting creation use the same denial promise. Underlying runtime freshness/cache behavior remains SDK-owned.",
+        "MechanismConfidence": "High confidence in bounded changed scheduling and shared requests. The possible extra sequential RPC is real, but a large expensive internal runtime operation per invocation is not established by this repository.",
+        "MagnitudeUncertainty": "Credential-rotation frequency, RPC latency, and internal runtime cache hit behavior are unknown. The refresh intentionally updates advertised availability without blocking authentication.",
+        "Verdict": "No high-confidence actionable regression: the new policy consumer is an intentional bounded refresh, and startup/credential process fan-out is not increased."
+      },
+      {
+        "Scenario": "Push/remove client managed permissions and launch Copilot sessions with the aggregate",
+        "CriticalPath": "Client contributions synchronously recompute the permissions aggregate. Effective permission changes retain the existing safe client-restart path. Copilot session launch still waits for runtime-managed session settings and applies bridged permissions before tool/session setup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/protocolServerHandler.ts:client managed-permissions handling; src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts:1835-1837",
+            "Operation": "Receive existing client permission notifications and resolve runtime-managed settings for Copilot session launch.",
+            "Cardinality": "One contribution per existing notification; launch policy queries retain their existing grouping by RPC/token/workingDirectory. Changing permissions to policy.get().permissions does not issue a new RPC.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Client permission contribution transport and per-session runtime managed-settings resolution already existed.",
+            "CriticalPathEffect": "Launch waits on the same authoritative resolution as before; notification aggregation is synchronous."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:managedPermissions runOnChange -\u003e _restartClientIfStartupConfigChanged",
+            "Operation": "Apply startup-baked aggregate permissions through the existing safe runtime restart mechanism.",
+            "Cardinality": "Only effective permission changes trigger the derived observer; a harness-denial-only publication does not restart the client.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The previous onDidChange permission event invoked the same restart helper.",
+            "CriticalPathEffect": "Existing restart scheduling defers around active work; changed observation preserves this behavior."
+          }
+        ],
+        "ScalingInput": "Client contribution count and effective deny/ask/domain-rule sizes; the aggregation algorithm and maps are unchanged. Descriptor rebuilding additionally observes whole policy changes but dispatches only after equality comparison.",
+        "EffectiveConcurrency": "Aggregation is synchronous, permission restart scheduling is shared and safe, and session policy resolution retains existing per-key in-flight coalescing.",
+        "CacheBehavior": "Equivalent aggregates suppress publication; the permissions-derived observable uses equality so denied-harness changes do not trigger permissions restarts. Client removal still deletes contribution entries.",
+        "MechanismConfidence": "High confidence that permission field relocation does not amplify session launch work or retention.",
+        "MagnitudeUncertainty": "Large aggregate rule sets can cost CPU, but that traversal and retained client map predate this diff.",
+        "Verdict": "No regression. The diff preserves existing permission aggregation/launch boundaries and prevents unrelated denial publications from restarting Copilot."
+      },
+      {
+        "Scenario": "Resume or continue an existing conversation after a harness is denied",
+        "CriticalPath": "Host denial filtering changes new creation and advertised descriptors, not existing-chat provider routing. Existing conversations retain their provider/resources; startup discovery/migration remains governed by existing startup-settlement scheduling.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_listClaudeCodeChats, _withPersistedWorkingDirectories; claudeAgentSdkService.ts:listSessions",
+            "Operation": "Enumerate existing SDK history and hydrate optional per-session metadata overlays during discovery.",
+            "Cardinality": "One in-flight SDK list shared by callers; metadata hydration scales with SDK history entries having primary directories. Known-session checks are limited to four concurrent operations.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same registered providers already performed SDK history discovery; actual starters were not gated by the removed renderer account callback.",
+            "CriticalPathEffect": "Discovery begins after startup settlement and is not newly moved onto first-session startup by this diff."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSessionMetadataStore.ts:read and hasKnownSession",
+            "Operation": "Try opening per-session metadata DBs, read overlay/known-session metadata, then dispose references.",
+            "Cardinality": "One DB reference per examined session per operation; read groups six metadata values, while known-session filtering uses a four-worker limiter.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical overlay reads, per-call reference disposal and known-session checks existed before the diff.",
+            "CriticalPathEffect": "Background catalog hydration waits for these reads; existing conversation resume uses its existing targeted metadata path."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts and src/vs/platform/agentHost/node/codex/codexAgent.ts:existing-chat runtime ownership",
+            "Operation": "Use existing conversation runtimes or their pre-existing resume/materialization paths.",
+            "Cardinality": "Existing conversation ownership remains unchanged. Codex ambient catalog refresh explicitly avoids native app-server activation while the provider is inactive.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Existing chat runtime acquisition and lifecycle were the same; the diff deliberately does not delete conversations or dispose their providers on denial.",
+            "CriticalPathEffect": "Conversation materialization has its previous SDK/runtime wait; advertising removal adds no teardown/recreation loop."
+          }
+        ],
+        "ScalingInput": "Existing history size and active conversations, with unchanged per-history metadata reads and bounded known-session checks.",
+        "EffectiveConcurrency": "Background discovery waits for startup settlement; known-session filtering has four workers, while overlay hydration uses the existing Promise.all mapping. No new global burst or per-chat policy RPC is added for existing chats.",
+        "CacheBehavior": "SDK module and in-flight list reuse are unchanged. Successful harness policy retains only two denial IDs and does not retain conversations. Contribution/cache/source handles retain existing disposal ownership.",
+        "MechanismConfidence": "High confidence from unchanged provider routing/lifecycle and explicit advertising-only filtering; no removed cleanup handle or new conversation retention is established.",
+        "MagnitudeUncertainty": "History size and external SDK listing allocation are unmeasured, but the relevant collection-wide work is pre-existing.",
+        "Verdict": "No introduced performance regression. Retaining providers for existing conversations does not establish new registration or discovery costs on the actual starter paths."
+      }
+    ],
+    "Summary": "Completed the performance pass across all 22 changed files and every diff page. No high-confidence introduced performance regression remains. IMPORTANT: withdraw/discard the previously submitted finding 'Defer background catalog work for policy-denied harnesses' at src/vs/platform/policy/common/copilotManagedSettings.ts:534. Further ownership tracing disproved its before/after premise: ElectronAgentHostStarter explicitly lacks AccountPolicyService (electronAgentHostStarter.ts:69-72), and NodeAgentHostStarter is instantiated by serverServices using a ConfigurationService with NullPolicyService (serverServices.ts:164). Thus the old account callback did not suppress registration in these actual starters, and the observed Claude bootstrap/catalog subprocess work was pre-existing. The finding was submitted prematurely and must not become a review comment. Reviewed lazy policy acquisition, credential/client invalidation, successful/failed caches, in-flight joining, provider registration/advertising, existing-conversation ownership, and permission bridging. No concrete performance regression fix was established for internal blame collection. Static inspection only; external SDK-internal network/cache details are not established by this repository."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-05T04:46:49.627225446Z",
+    "CompletedAt": "2026-12-05T04:52:02.861437779Z",
+    "WallClockMilliseconds": 313234,
+    "ModelCalls": 22,
+    "InputTokens": 2262190,
+    "OutputTokens": 13872,
+    "TotalTokens": 2276062,
+    "ReasoningTokens": 3879,
+    "CacheReadTokens": 2104265,
+    "CacheWriteTokens": 157859,
+    "APIDurationMilliseconds": 279259,
+    "ToolCalls": 123,
+    "NanoAIUnits": 74392600000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 2104265,
+      "cache_write": 157859,
+      "input": 66,
+      "output": 13872
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
