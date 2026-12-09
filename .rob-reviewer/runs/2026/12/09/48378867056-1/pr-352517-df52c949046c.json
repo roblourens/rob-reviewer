@@ -1,0 +1,308 @@
+{
+  "PullRequest": {
+    "Number": 352517,
+    "Title": "agentHost: prototype AHP model responses end to end (do not merge)",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\n\u003e [!WARNING]\n\u003e **Prototype. Do not merge.** This depends on the unmerged microsoft/agent-host-protocol#751 (the implementation of the proposal in microsoft/agent-host-protocol#750). It tests the protocol in a real host and client before #751 merges. Don't merge it until #751 merges and the protocol here is synced from a merged commit.\n\u003e\n\u003e It's also based on #352526, which keeps the Copilot home's MCP servers and hooks out of completion sessions. That PR's commit is the first one here, so review it there; this PR's diff includes it until it merges.\n\nThis prototypes AHP **model responses** end to end in VS Code. A client runs one model call outside any chat on a model from the host's catalog (`createModelResponse` plus the `ahp-model-response:` channel). The Copilot agent in the agent host serves it, and VS Code's own utility requests can go through it behind an experimental setting.\n\n## What's in it\n\n### Protocol (generated)\n\n`src/vs/platform/agentHost/common/state/protocol/` is synced with `scripts/sync-agent-host-protocol.ts`, and nothing in it is edited by hand. It's a **narrow** sync: the recorded pin (`1928cd4e`) and its documented backports, plus **only #751's own change** at `39f85665`, without the search channel. A full sync from #751 would also bring about 1.5k lines of unrelated upstream changes, including the `Turn` → `MaterializedTurn | DeferredTurn` change, which breaks about 690 call sites. `state/AGENTS.md` records the backport and how to reproduce it. The only hand-written consumer the sync required is the new `createModelResponse` handler.\n\n### Host\n\n- **Catalog.** The Copilot agent sets `modelResponses: {}` on every model whose runtime catalog entry supports tool calls, except Auto, which routes. It also asks the runtime for the account's utility models (`includeUtilityModels`, for the host's own catalog only) and lists them with `modelResponses` and a `vscode.model.modelResponsesOnly` `_meta` marker. VS Code's model pickers skip models with that marker. It also marks one of them with `vscode.model.utility`: the model the host's own utility requests (titles, commit messages, branch names) run on, which is the first utility model the account lists. That's the model it recommends for clients' utility requests.\n- **Channel** (`node/agentHostModelResponses.ts`). Model responses are per connection, like TCP channels:\n  - The URI is reserved synchronously, with `AlreadyExists` for a duplicate.\n  - The model call starts only after the subscribe response is sent, with or without windowed delivery. Starting without a window needed a new `startWithoutWindow` hook on served channels.\n  - `unsubscribe`, before or after subscribing, cancels and releases the response. So does losing the connection.\n  - Another connection's `subscribe` gets `NotFound`. A client that doesn't subscribe within 30 s loses the reservation.\n  - Each action takes a position in the host's action order (`createServerActionEnvelope`), but none enters shared state or replay buffers. `reconnect` reports model response channels as `missing`.\n  - Only direct clients may create model responses. Relayed clients get `PermissionDenied`, as with decisions.\n- **Validation** (`validateModelResponseParams`). Covers the spec's message, tool and model rules: system messages first, every tool call answered by exactly one leading `toolResult` in the next user message, unique call IDs and tool names, images only with `supportsVision`, `config` values that match `configSchema`, `maxOutputTokens`, and `required` needing a tool. The agent then adds what only it knows.\n- **Copilot run** (`CopilotCompletionSessions.runModelResponse`, built on #351443's completion sessions):\n  1. It creates a short-lived runtime session. The system messages replace the system prompt, there's no config discovery, memory, skills, extensions, hooks or MCP servers (every server the Copilot home configures is disabled by name, from #352526), and the request's tools are declared **without handlers**, with `defer: 'never'` and `availableTools` limited to them. The model's `thinkingLevel` (or `reasoningEffort`) config becomes the session's reasoning effort.\n  2. It imports the conversation with `session.rpc.history.importConversation`.\n  3. It runs one turn with `sendMessages({ messages: [], wait: true })` and streams text and reasoning deltas as `modelResponse/part`, `/delta` and `/reasoning`.\n  4. On tool calls, it returns them as parts and aborts at `external_tool.requested`. A call to a tool that wasn't offered aborts at once and fails the response with `invalidToolCall`.\n  5. It deletes the session.\n\n  Output arrives only after the turn starts, so imported records are never reported as output.\n\n### Client\n\n- `StateComponents.ModelResponse` and `ModelResponseStateSubscription` use the generated `modelResponseReducer`.\n- `IAgentConnection.createModelResponse` (protocol client, local and editor-remote services) sends the command and **subscribes without waiting** for its result, which exercises ordered admission. It resolves with the final state and unsubscribes when done or cancelled. It runs only on a connected client. A reconnect fails running responses and never resubscribes them.\n- **Utility requests.** Thinking titles, goal summary, tool risk, edit explanation, dictation cleanup and the issue title get their model from `IChatUtilityModelService.selectSmallModel`, instead of each looking up Copilot's `copilot-utility-small`:\n  - With `chat.agentHost.utilityRequests.enabled` (experimental, off by default), it's the model the connected agent host recommends (`vscode.model.utility`), whatever its ID, as long as the host serves it with `modelResponses` and policy allows it. Requests on it go to the host as text-only model responses, with `requester: { kind: 'client', id: \u003cpurpose\u003e }`.\n  - It falls back to `copilot-utility-small` when the setting is off, the host recommends no model, or the user chose a model of their own: `chat.utilitySmallModel` is set, or `chat.byokUtilityModelDefault` isn't `copilot`. The Copilot extension applies those settings. The window can't tell which main model they resolve against, so it never moves them to the host's Copilot model.\n  - So a window without the Copilot extension still gets titles and summaries from the host. Before, every caller stopped when the extension's model was missing.\n  - Tool risk assessment's own model setting and dictation's optional second model still name a language model directly.\n  - A `rateLimited` failure backs off like a rate-limited language model. The setting changes only which route VS Code uses for its own requests, so it has no policy.\n\n## Copilot runtime gaps, handled in VS Code\n\nThese are tracked in github/copilot-agent-runtime#51146. This PR doesn't change the runtime.\n\n- **No reasoning on imported assistant messages,** so there's no `continuation` round trip. Reasoning parts and continuations are left out of the import, and the call runs on portable history, as the spec allows.\n- **Imported tool results are text only.** Text-like embedded resources are decoded. Any other content type, such as images, is rejected with `InvalidParams` at creation.\n- **No per-request tool choice or temperature.** `toolMode: required` is rejected with `InvalidParams`. `toolMode: none` offers no tools, so a provider that requires tool definitions for tool calls in history may reject that call.\n- **Ending at a tool call needs `abort()`,** which records the turn as interrupted. The session is deleted afterwards anyway.\n- **An empty batch sends `x-initiator: agent`** for Copilot models, confirmed against the bundled runtime in the integration test.\n- **No output cap for Copilot models.** The spec only lets a host apply a *lower* limit, so `maxOutputTokens` is rejected with `InvalidParams` rather than ignored. Model config other than the thinking level, such as `contextSize`, is rejected too.\n- **No turn without a prior user message** (github/copilot-agent-runtime#36669). A conversation without a user message with text or data is rejected with `InvalidParams`.\n- **Every session starts the Copilot home's MCP servers, plugins' included, and its first turn waits for them to load.** There's no per-session switch to skip them, so each completion session (#351443's and model responses alike) looks them up with `mcp.discover` and disables them all by name. That fix is in #352526. Discovery and session creation together take 12–15 ms. Without this, each call waited 2.7–5.2 s before its turn started with a home that enables two plugins with MCP servers. See [Latency](#latency).\n- **Repository hooks run by default from the runtime's working directory** for a session that has none of its own. User and plugin hooks stay out of completion sessions because they don't discover configuration. #352526 turns off both kinds explicitly (`enableHostHooks`, `enableRepositoryHooks`), since a `sessionStart` hook runs a command on every call and can add a startup prompt to it.\n- The runtime leaves a `.session-operation-locks/\u003cid\u003e.lock` file behind for each deleted completion session. This isn't specific to model responses.\n\n## Latency\n\nA first live run took 2.7–5.7 s per call. Timing each phase in a live run, against the real Copilot API, with `gpt-4o-mini`, three rounds per variant, isolated `COPILOT_HOME`, and a clean environment, shows where the time went:\n\n- **Cause.** Almost all of it was between sending the turn and the runtime's `assistant.turn_start`. The runtime was starting the MCP servers of the Copilot home's enabled plugins, and then ran a repository hook. It depends on the Copilot home, not this path:\n  - With an empty home, every variant takes about 0.45 s.\n  - With a copy of a home that enables two plugins, every variant took 3–6 s, including #351443's own completion recipe (3.9–6.0 s).\n  - The agent session environment I first measured from, model listing, client start, tool declarations, `importConversation`, and subscription admission were each ruled out.\n- **Fix (VS Code), split out to #352526.** Completion sessions disable every discovered MCP server and turn off host and repository hooks, as described in the runtime gaps above. This also speeds up #351443's completion sessions on such homes.\n\nAfter the fix, on the same two-plugin home, per call:\n\n| Phase | Time |\n|---|---|\n| `createModelResponse` + `subscribe` admission (client-measured) | ≤ 2 ms |\n| Copilot client acquisition (one start per host, not per call or connection) | 0 ms |\n| MCP discovery + session creation | 12–15 ms |\n| `importConversation` | ≤ 1 ms |\n| Send → `assistant.turn_start` | about 13 ms (was 2.7–5.2 s) |\n| Model call, as the runtime reports it (first token after 290–360 ms) | 370–440 ms |\n| **End to end at the client** | **0.40–0.47 s** |\n\nOther measurements:\n\n- #351443's completion recipe in the same host takes 0.45–0.49 s.\n- With tools declared, a call takes 0.49–0.58 s.\n- `models.list` with `includeUtilityModels` runs once per catalog refresh, never per call.\n- Mapping the thinking level to a reasoning effort isn't on the utility route: the window sends no model config, and the utility model has no `configSchema`.\n\nThe window's 5 s budget for background utility requests is now comfortable.\n\n## Protocol findings for #751\n\nFindings 1–5 are addressed in #751 as of `13b665e5`, which this prototype hasn't synced yet: version gating with `MethodNotFound` (microsoft/agent-host-protocol#756 tracks how clients offer newer versions), `isHidden`, `maxOutputTokens` as a hint, the part-boundary rule scoped to protocol parts, and discovering `required` as an open question. Findings 6 and 7 are newer and were sent to #751.\n\n1. **Actions at the development version can't reach released clients.** VS Code's client offers `1.0.0` (`SUPPORTED_PROTOCOL_VERSIONS`), and the four `modelResponse/*` actions are registered at `1.2.0`. A strictly conforming host must not send them to this client, so a client can create a model response whose output never arrives. §9 lists this as open. In practice it blocks every released client. VS Code's host doesn't filter these actions, so the prototype works, but that isn't conformant. Possible fixes:\n   - Exempt host-only actions on a channel the client created itself, since creating it shows the client understands them.\n   - Have a host advertise `modelResponses` only to clients that negotiated a version that includes the actions.\n2. **No way to mark a catalog model as for model responses only.** A utility model has to be in `models` to be named, so every client that lists `models` in a picker shows it. VS Code uses a `_meta` marker, but other clients would still show the model. A standard flag, for example `modelResponses: { only: true }`, or a separate list would fix this.\n3. **`required` can't be served by runtimes without per-request tool choice.** Rejecting `required` works, but clients learn that only by trying. A capability field, for example `modelResponses.requiredToolMode`, would let `vscode.lm` and MCP sampling choose up front.\n4. **`maxOutputTokens` on hosts without a cap.** The spec allows only a lower limit. A host that can't cap output must either reject the field, which makes it unusable, or ignore it, which breaks the spec. Consider letting a host say it ignores the field.\n5. **Part boundaries vs. one-text-per-message runtimes.** The rule that clients and hosts never merge or split parts can't hold inside a host whose runtime stores one text per message. Here, user and system text parts are joined with blank lines, and assistant markdown parts are concatenated. Consider saying the rule binds the protocol representation, not the provider call.\n6. **A host can't say which model to use for utility requests.** `isHidden`'s own example is a small model for utility requests, but a client can find that model only by hard-coding a host's model IDs, and it may then disagree with the model the host uses for its own background requests. Proposed: an optional hint, for example `ModelResponsesCapability.utility?: boolean`, on at most one model per agent. It's advice, not routing: the client still names the model, and the host never substitutes one. VS Code uses a `vscode.model.utility` `_meta` marker until then, and will prefer the native field once it exists.\n7. **§4.2 doesn't say what a conversation must contain.** Nothing rules out an empty conversation, a message without parts, no user message, or a conversation that ends with an assistant message, which providers treat differently (prefill or a new message). Yet a host MUST accept any history that follows the rules. The Copilot runtime can't run a turn without a user message, so VS Code's host rejects one, which the current text doesn't allow. Proposed: every message has at least one part, and the conversation has at least one user message and ends with one. VS Code's utility route already requires the last message to be a user message.\n\n## How MCP sampling and `vscode.lm` would map (not in this PR)\n\n- **MCP sampling** (`sampling/createMessage`):\n  - The client answers with a model response: `systemPrompt` becomes a `system` message, text and images become `text` and `data` parts, `tool_use` and `tool_result` become tool calls and `toolResult` parts, and `maxTokens` becomes `maxOutputTokens`. The requester is `{ kind: 'mcpServer', id: \u003cserver\u003e }`.\n  - `toolChoice: required`, image tool results and MCP's required `maxTokens` fail against the Copilot agent today because of the gaps above. A client would have to drop `maxTokens` (finding 4).\n  - The continuation would stay client-side, scoped to the server.\n- **A host-backed `vscode.lm` provider:**\n  - List the models with `modelResponses`, without the model-responses-only ones in pickers. `toolCalling` is always true, and `imageInput` follows `supportsVision`.\n  - Stream parts into `LanguageModelTextPart`, `LanguageModelThinkingPart` and `LanguageModelToolCallPart`. Cancellation unsubscribes, and the requester comes from `requestInitiator`.\n  - `LanguageModelToolMode.Required` must be gated on finding 3.\n\n## Validation\n\nEverything ran on macOS with Node 24.22.3.\n\nUtility model selection (host recommendation and `selectSmallModel`):\n\n- `pnpm run typecheck-client`: passed.\n- `./scripts/test.sh --runGlob '**/{agentHost/test/node/copilotAgent,agentHost/test/node/copilotModelSources,agentHost/test/node/agentHostModelResponses,chat/test/common/chatUtilityModelService,chat/test/common/chatThinkingTitleService,chat/test/browser/tools/chatToolRiskAssessmentService,chat/test/browser/chatSpeechToTextService,chatContentParts/chatThinkingContentPart,chat/test/browser/chatGoalSummaryService,agentSessions/agentHostLanguageModelProvider,issue/test/electron-browser/issueReporterRecording}.test.js'`: **1541 passing, 0 failing** (1 pending).\n- `./scripts/test-integration.sh --runGlob '**/agentHost/test/node/providerIntegration/{copilotModelResponses,copilotUtilityModel,copilotByokDirect}.integrationTest.js'`: **8 passing, 0 failing**.\n- `pnpm run valid-layers-check`: passed.\n- `pnpm run oxlint` on the 16 changed files: passed, no warnings.\n- **Live run.** A standalone agent host with an isolated Copilot home, against the real Copilot API, recommended exactly one model, `gpt-4o-mini`, the same model as the extension's `copilot-utility-small`. A title request on it completed with `endTurn` in 678 ms.\n\nAfter rebasing onto #352526, which is on a newer `main`:\n\n- `pnpm run typecheck-client`: passed. The rebase needed one test fix: `main` added an `IAssignmentService` parameter to `AgentHostProtocolClient`, which `agentHostModelResponses.test.ts` now passes.\n- `./scripts/test.sh --runGlob '**/{agentHost/test/common/agentSubscription,agentHost/test/node/agentHostModelResponses,agentHost/test/node/copilotAgent,agentHost/test/node/copilotModelSources,agentSessions/agentHostLanguageModelProvider,chat/test/browser/chatSpeechToTextService,chatContentParts/chatThinkingContentPart,chat/test/common/chatUtilityModelService}.test.js'`: **1588 passing, 0 failing** (1 pending).\n- `./scripts/test-integration.sh --runGlob '**/agentHost/test/node/providerIntegration/{copilotModelResponses,copilotUtilityModel,copilotByokDirect}.integrationTest.js'`: **8 passing, 0 failing**.\n- `pnpm run test-agent-host-e2e`: all 10 suites pass: **993 passing, 0 failing** (104 pending).\n- `pnpm run oxlint` on the changed files: passed, no warnings.\n\nThe results below are from the previous base.\n\n- `pnpm run typecheck-client`: passed.\n- `pnpm run build-fast --client-only`: passed.\n- `./scripts/test.sh --runGlob '**/{platform/agentHost/test/**/*,workbench/contrib/chat/test/**/{chatUtilityModelService,chatSpeechToTextService,chatThinkingContentPart,agentHostLanguageModelProvider,agentHostChatContribution}}.test.js'`: **20967 passing, 0 failing** (79 pending).\n- `./scripts/test-integration.sh --run src/vs/platform/agentHost/test/node/providerIntegration/copilotModelResponses.integrationTest.ts`: **2 passing**. This runs against the bundled Copilot runtime and a loopback Copilot API: exactly one model call carries the imported conversation (replaced system prompt, assistant tool call, tool result, no datetime stamp, only the request's tools), and a tool call comes back with no second model call.\n- `./scripts/test-integration.sh --runGlob '**/agentHost/test/node/{*,providerIntegration/*}.integrationTest.js'`: **319 passing, 0 failing** (9 pending).\n- `pnpm run test-agent-host-e2e`: all 10 suites pass: **993 passing, 0 failing** (104 pending).\n- `pnpm run oxlint \u003cchanged files\u003e`: passed, no warnings.\n- **Live run.** A standalone agent host (`out/vs/platform/agentHost/node/agentHostServerMain.js`) and a raw AHP WebSocket client, against the real Copilot API on the client's `1.0.0`:\n  - The catalog advertised `modelResponses` on the tool-calling models, and listed the utility models with the marker.\n  - A title streamed from `gpt-4o-mini` and ended with `endTurn`.\n  - A tool call came back with `toolCalls`, and a follow-up with its `toolResult` ended with `endTurn`.\n  - `toolMode: required` and an unlisted model were refused with `InvalidParams`.\n  - `unsubscribe` before `subscribe` meant the call never started (`NotFound` on a later subscribe).\n\nNew tests:\n\n- Host translation (`copilotModelSources.test.ts`): conversation import, tool-call return with abort, `invalidToolCall`, cancellation, `toolMode: none`, and rejection of `required`, binary tool results, and conversations without a user message.\n- Protocol, against a real `ProtocolServerHandler` and VS Code client in memory (`agentHostModelResponses.test.ts`):\n  - creation, streaming and release;\n  - the call not starting before the subscription;\n  - unsubscribe before subscribing;\n  - delivery with and without a window;\n  - cancellation;\n  - privacy and `AlreadyExists`;\n  - refusals;\n  - validation rules.\n- Client reducer (`agentSubscription.test.ts`), picker filtering, and utility routing.\n\nLatency follow-up:\n\n- `./scripts/test.sh --runGlob '**/platform/agentHost/test/node/{copilotModelSources,agentHostModelResponses,copilotAgent}.test.js'`: **1224 passing, 0 failing**.\n- `./scripts/test-integration.sh --runGlob '**/agentHost/test/node/providerIntegration/{copilotUtilityModel,copilotByokDirect,copilotModelResponses}.integrationTest.js'`: **8 passing, 0 failing**. These run the real runtime's `mcp.discover`.\n- `pnpm run typecheck-client` and `pnpm run oxlint` on the changed files: passed.\n\nNot done: Azure pipeline validation of the new real-provider integration test, which the agent host E2E skill requires before merge.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/352517",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "lramos15",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "a0a27bd31de88356f7d2987455c630a646d66462",
+    "HeadRef": "agents/prototype-ahp-model-responses-vscode",
+    "HeadSHA": "df52c949046cfdceac5fb49821e15ddf89cbf7eb",
+    "CreatedAt": "2026-12-08T00:53:57Z",
+    "UpdatedAt": "2026-12-08T15:40:01Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 278,
+      "BasePath": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts",
+      "BaseLine": 333,
+      "IntroducingPath": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts",
+      "IntroducingCommit": "d76a3664042b538ba7fc4a5949d539f7cdbf75c6",
+      "MechanismFamily": "eager-work",
+      "PerformanceCategory": "latency",
+      "Mechanism": "Each model-source or account-utility completion created a fresh runtime session that disabled only the built-in GitHub MCP server. Other configured MCP servers were eagerly started despite availableTools being empty; their initialization delayed the first model turn and repeated for subsequent throwaway sessions.",
+      "Symptom": "Utility and model-source completions could wait for unrelated configured MCP server startup before issuing their model request, while also launching unnecessary stdio subprocesses. This consequence is statically supported by the session configuration and integration coverage, not locally timed.",
+      "FixedBehavior": "Discover the configured MCP server names before creating each completion session and disable all of them, so tool-free completion requests no longer start or wait for irrelevant MCP servers.",
+      "Evidence": "Before the PR, completeWithModelSource and completeWithUtilityModel called client.createSession directly with getBaseSessionConfig, whose base line 333 disabled only github-mcp-server. Configured user/plugin MCP servers could therefore start in each throwaway, tool-free completion session, and the runtime gates the first turn on their initialization. Both callers now use _createSession (new lines 131 and 175), which discovers configured servers and includes their names in disabledServers at lines 276-278. The changed provider integration tests configure recording user and plugin stdio servers and assert that neither runs during model-source or utility completions; copilotModelSources.test.ts also asserts the expanded disabled-server list. Blame identifies the introducing throwaway-session implementation.",
+      "Confidence": 0.95
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "boundary-fanout",
+      "repeated-work",
+      "cleanup-lifecycle",
+      "cache-lifecycle",
+      "unbounded-retention",
+      "serialization-allocation",
+      "missing-coalescing",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Existing utility features with agent-host routing disabled, unavailable, or overridden by user model settings",
+        "CriticalPath": "Model selection and the existing language-model request must finish before the feature receives text. The new selector short-circuits before accessing host state when the setting is disabled.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/common/chatUtilityModelService.ts:selectSmallModel and _run",
+            "Operation": "Select the Copilot utility alias and invoke ILanguageModelsService.sendChatRequest through the existing provider path.",
+            "Cardinality": "One selection and one request per effective uncached invocation, followed by existing streamed response delivery.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Feature callers selected the same alias directly and used the same utility service request path.",
+            "CriticalPathEffect": "Unchanged model selection and response latency."
+          }
+        ],
+        "ScalingInput": "One request per uncached feature invocation; existing feature-level caching and in-flight sharing remain in place.",
+        "EffectiveConcurrency": "Existing background limiter of three; foreground requests are not globally limited by this service. Delayed host-service registration does not itself start an additional runtime on this path.",
+        "CacheBehavior": "Thinking-title persistence, goal-summary LRU/in-flight sharing, tool-risk LRU/in-flight sharing, keyed utility-request sharing, and rate-limit backoff are preserved.",
+        "MechanismConfidence": "High: traced the configuration short-circuit, selector fallback, service registration, and unchanged request branch.",
+        "MagnitudeUncertainty": "No timing measurements; additional configuration reads are small and do not establish an actionable regression.",
+        "Verdict": "No high-confidence performance regression."
+      },
+      {
+        "Scenario": "Opt-in agent-host thinking-title generation",
+        "CriticalPath": "On a title-cache miss, select the advertised host utility model, create/subscribe to a private response, create a runtime session, import the prompt, and await one model response. This is asynchronous background work rather than a prerequisite for the main chat turn.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/browser/agentHostProtocolClient.ts:createModelResponse",
+            "Operation": "Send createModelResponse and subscribe without waiting between them; receive streaming actions; unsubscribe on completion/cancellation.",
+            "Cardinality": "Two pipelined requests per effective cache miss, O(output chunks) notifications, and an unsubscribe.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One existing language-model request through the window's provider, without a model-response subscription.",
+            "CriticalPathEffect": "Host admission/subscription precedes the model run; there is no extra serialized create-then-subscribe round trip."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:runModelResponse, _createSession, _run, and _release",
+            "Operation": "Acquire the shared runtime client; discover MCP server names; create a session; import conversation history; sendMessages; later disconnect/delete the session.",
+            "Cardinality": "One discovery, session creation, history import, and sendMessages per admitted request. Cleanup adds disconnect/delete off the result's critical path.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Window utility requests did not use this AHP throwaway-session pipeline.",
+            "CriticalPathEffect": "Discovery, session creation, import, and the model turn are sequential prerequisites. Cleanup is asynchronous."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:runModelResponse send callback",
+            "Operation": "Runtime issues the model inference request.",
+            "Cardinality": "One model call per admitted request; integration coverage asserts exactly one call.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Also required one inference request, through the extension's endpoint.",
+            "CriticalPathEffect": "Inference completion is required for the title."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClient and _ensureClientOnce",
+            "Operation": "Start/acquire the shared Copilot runtime when cold.",
+            "Cardinality": "Shared/coalesced runtime acquisition, not one process per response; warm requests reuse the runtime.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "This window utility-request route did not acquire the host runtime.",
+            "CriticalPathEffect": "Cold runtime initialization may precede the request."
+          }
+        ],
+        "ScalingInput": "Distinct relevant visible reasoning-content keys, not every rendered row or repeated caller. Input content is sliced to 2,000 characters.",
+        "EffectiveConcurrency": "At most three background utility requests per service; requests recheck relevance before starting and cancel after five seconds. Host admission allows up to 16 runnable/retained response channels per connection.",
+        "CacheBehavior": "Seven-day persisted title cache bounded to 1,000 entries; pending requests share content/session keys. Host model discovery reads current root state. MCP discovery is performed for each session, not cached. Warm runtime acquisition is shared.",
+        "MechanismConfidence": "High: traced feature cache, request sharing, limiter, protocol ordering, shared runtime acquisition, and integration assertions.",
+        "MagnitudeUncertainty": "Cold-runtime/session/discovery durations depend on environment. The extra protocol/session work implements the explicitly opt-in route; no redundant fan-out or lost optimization with independently significant impact was established.",
+        "Verdict": "Intentional opt-in transport change; no high-confidence actionable performance regression."
+      },
+      {
+        "Scenario": "Opt-in foreground goal summaries, tool-risk assessments, edit explanations, dictation cleanup, and issue titles",
+        "CriticalPath": "The particular feature waits for selection and the final text. Tool assessment can gate tool progression; dictation cleanup has an existing five-second deadline. Edit explanations combine all files/changes into one prompt rather than issuing a request per file.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/common/chatUtilityModelService.ts:_sendToAgentHost; src/vs/platform/agentHost/browser/agentHostProtocolClient.ts:createModelResponse",
+            "Operation": "Route one logical utility request to the connected host using a private create/subscribe/action/unsubscribe channel.",
+            "Cardinality": "One channel per uncached invocation or combined explanation batch; two pipelined request messages plus streamed actions and unsubscribe.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One language-model service request per same effective invocation/batch.",
+            "CriticalPathEffect": "Completion of the response precedes feature result delivery."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:runModelResponse and _createSession",
+            "Operation": "MCP discovery, session creation, conversation import, and sendMessages on the shared runtime.",
+            "Cardinality": "One of each per admitted response, independent of the number of files in an explanation batch.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No AHP session/import pipeline for these window requests.",
+            "CriticalPathEffect": "Sequential prerequisites for inference; disconnect/delete run after result completion."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:runModelResponse",
+            "Operation": "Execute the model inference.",
+            "Cardinality": "One model call per admitted cache miss/batch, not per file/change.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same feature also awaited one inference call through its selected language-model provider.",
+            "CriticalPathEffect": "Feature awaits inference, subject to caller cancellation/deadline."
+          }
+        ],
+        "ScalingInput": "Distinct summary prompts, normalized tool/parameter keys, explanation batches, completed dictations, and explicit issue-title invocations. Summary input is capped at 4,000 characters; tool prompt parameters have an existing cap.",
+        "EffectiveConcurrency": "Foreground work bypasses the background limiter as before; host response admission is connection-local, not a global process limiter. Runtime acquisition coalesces, but session RPCs for independent responses can overlap.",
+        "CacheBehavior": "Goal summaries use a 50-entry LRU and prompt-keyed in-flight joining. Tool risk uses a 200-entry LRU (including undefined assessments) and normalized-key in-flight joining. Edit explanations remain batched. Rate-limit failures back off by stable provider/model key.",
+        "MechanismConfidence": "High: inspected callers, request batching, cache keys, negative-cache behavior, cancellation, and host admission.",
+        "MagnitudeUncertainty": "No measured latency comparison for opt-in session routing versus extension inference. Session setup cost is real, but no concrete avoidable regression beyond the intended architecture change was established.",
+        "Verdict": "No high-confidence performance finding; no per-file or per-tool-call fan-out beyond distinct uncached logical requests."
+      },
+      {
+        "Scenario": "Direct AHP model responses with long histories, streaming output, or external tool calls",
+        "CriticalPath": "Synchronous validation/reservation precedes subscription; the run begins only after the subscription response/snapshot is established. Runtime session creation and history import precede a single inference turn. External tool requests abort that turn before runtime tool execution.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotModelResponses.ts:toCopilotModelResponseConversation and validateCopilotModelResponse",
+            "Operation": "Translate portable history, join text, and decode text embedded tool results; serialize the imported history through the SDK.",
+            "Cardinality": "Validation translates history once and execution translates it again; one full history import per request.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No createModelResponse feature existed.",
+            "CriticalPathEffect": "Validation and import occur before inference."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/agentHostModelResponses.ts:ModelResponseChannel._dispatch and send",
+            "Operation": "Reduce streamed actions into local state and deliver them through the existing windowed channel scheduler.",
+            "Cardinality": "O(output chunks); adjacent model-response deltas are not currently merged by the generic state policy. Delivery queues retain bounded backlog and have queue-length protection.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "This channel and its streamed state did not exist.",
+            "CriticalPathEffect": "Output delivery/final lifecycle is required for the client result."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:runModelResponse send callback",
+            "Operation": "Run one model turn on imported history, aborting at external tool requests.",
+            "Cardinality": "One inference call per response; tool declarations do not execute tools or introduce subsequent model turns in the covered flow.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No direct AHP model-response operation.",
+            "CriticalPathEffect": "Await the completed inference/abort outcome."
+          }
+        ],
+        "ScalingInput": "History messages, text/base64 tool-result bytes, offered tools, output parts/chunks, and concurrent admitted channels.",
+        "EffectiveConcurrency": "Up to 16 runnable/retained responses per connection; no process-global limiter. Shared runtime startup is coalesced. Each channel starts only once; a 30-second pre-subscribe lease and five-minute run cancellation bound ordinary lifecycles.",
+        "CacheBehavior": "The caller owns/resends history; there is no retained replay cache for these private actions. Server state is retained only while the channel is held. Duplicate channel creation is rejected.",
+        "MechanismConfidence": "High for translation, action frequency, delivery limits, and tool-call stop behavior; insufficient evidence of significant avoidable cost.",
+        "MagnitudeUncertainty": "History size and chunk rates are not measured. Duplicate history translation and unmerged deltas are visible, but evidence does not establish a substantial regression requiring a finding for this new API.",
+        "Verdict": "No high-confidence actionable performance regression."
+      },
+      {
+        "Scenario": "Response cancellation, unsubscribe, connection loss, and reconnect",
+        "CriticalPath": "Cancellation releases the client subscription; unsubscribe or transport disposal disposes the served channel and cancels its token. Reconnect excludes non-resumable model-response channels rather than recreating their requests.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/browser/agentHostProtocolClient.ts:createModelResponse finally; src/vs/platform/agentHost/common/state/agentSubscription.ts:_disposeSubscriptionEntry",
+            "Operation": "Unsubscribe when the final reference is released.",
+            "Cardinality": "One normal release per response, with existing late-subscribe cleanup safeguards.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No model-response subscriptions existed.",
+            "CriticalPathEffect": "Stops retention/work for the released response; no reconnect replay is needed."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_run and _release",
+            "Operation": "Abort cancelled sessions and disconnect/delete throwaway sessions.",
+            "Cardinality": "Abort for a cancelled live session, then normal disconnect/delete cleanup; existing replacement-client cleanup is reused.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The cleanup implementation already served other completions; model responses newly use it.",
+            "CriticalPathEffect": "Cancellation settles callers without waiting for asynchronous session deletion."
+          }
+        ],
+        "ScalingInput": "Active response channels and pending streamed data at cancellation/disconnection.",
+        "EffectiveConcurrency": "Cleanup runs asynchronously per completed/cancelled session, as in the existing completion implementation. Connection disposal tears down its served channels together.",
+        "CacheBehavior": "No model-response history is inserted into shared replay buffers. Subscription entries are removed at zero references, and the server response map removes disposed channels.",
+        "MechanismConfidence": "High: inspected final-reference disposal, channel ownership/removal, transport disposables, token cancellation, and reconnect filtering.",
+        "MagnitudeUncertainty": "Runtime abort/delete durations and cancellation prevalence are unknown; no new lost cleanup handle or unbounded retention was found.",
+        "Verdict": "No cleanup-lifecycle or retention finding."
+      },
+      {
+        "Scenario": "Existing host utility/model-source completions with configured home/plugin MCP servers, plus host catalog refresh",
+        "CriticalPath": "Completions acquire the shared client, resolve the utility model when needed, discover configured MCP server names, create a session with those servers disabled, and run inference. Catalog refresh continues using its existing coalesced listing request.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_createSession",
+            "Operation": "Discover configured MCP names and pass all of them as disabledServers during session creation.",
+            "Cardinality": "One new discovery RPC per completion, followed by the existing session-creation call; not one RPC per server.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Created sessions directly and disabled only github-mcp-server.",
+            "CriticalPathEffect": "Discovery is newly awaited, but prevents irrelevant server startup from blocking the first model turn."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_createSession and getBaseSessionConfig",
+            "Operation": "Avoid configured stdio MCP server startup and host/repository hook commands for tool-free completion sessions.",
+            "Cardinality": "Previously potentially one server process per configured enabled stdio server per throwaway session, plus configured hooks; now suppressed.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Completion sessions could inherit these configured servers/hooks despite needing no tools.",
+            "CriticalPathEffect": "Removes server initialization and hooks from the model-call startup path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotCompletionSessions.ts:_getUtilityModel; src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_refreshModels and _listModels",
+            "Operation": "List utility models for completion selection/catalog advertisement.",
+            "Cardinality": "Utility-model lookup is cached/coalesced per runtime client and token in an eight-entry LRU; absent/failed lookups are evicted. Catalog refresh remains coalesced and adds an includeUtilityModels option to its existing listing RPC.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Existing utility completion lookup already included utility models; host catalog listing did not advertise them.",
+            "CriticalPathEffect": "Cold lookup precedes a utility completion; catalog refresh remains outside individual warm request selection."
+          }
+        ],
+        "ScalingInput": "Effective completion requests, configured server names, distinct account tokens, and coalesced catalog-refresh generations.",
+        "EffectiveConcurrency": "One shared runtime with coalesced startup; independent completion sessions may run concurrently. No per-server boundary fan-out is added by discovery.",
+        "CacheBehavior": "Positive utility-model lookup caching and failure/empty-result eviction remain intact. Discovery results are not cached, allowing configuration changes to be observed. Catalog ownership/generation checks and refresh coalescing remain intact.",
+        "MechanismConfidence": "High: traced before/after session configuration and both completion callers, inspected recording-server integration coverage, and obtained the old mechanism's introducing commit through base-line blame.",
+        "MagnitudeUncertainty": "Server/hook durations depend on user configuration. The removed eager-start mechanism and its critical-path effect are concrete; no local timing was performed.",
+        "Verdict": "Concrete performance regression fix recorded through report_regression_fix; no new finding for the intentional discovery-versus-startup tradeoff."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all 59 changed files and all diff pages, with targeted caller/lifecycle/cache/boundary investigation. No high-confidence diff-introduced actionable performance regression found. Recorded one concrete fix for eager MCP server startup in throwaway completion sessions, with blame provenance. Review was static; runtime/SDK-internal timings were not measured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-09T19:12:13.398169154Z",
+    "CompletedAt": "2026-12-09T19:16:46.28115993Z",
+    "WallClockMilliseconds": 272882,
+    "ModelCalls": 15,
+    "InputTokens": 1509936,
+    "OutputTokens": 11334,
+    "TotalTokens": 1521270,
+    "ReasoningTokens": 2985,
+    "CacheReadTokens": 1342649,
+    "CacheWriteTokens": 167242,
+    "APIDurationMilliseconds": 241878,
+    "ToolCalls": 106,
+    "NanoAIUnits": 66579990000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1342649,
+      "cache_write": 167242,
+      "input": 45,
+      "output": 11334
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
