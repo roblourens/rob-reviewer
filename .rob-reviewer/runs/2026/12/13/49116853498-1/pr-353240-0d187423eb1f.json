@@ -1,0 +1,341 @@
+{
+  "PullRequest": {
+    "Number": 353240,
+    "Title": "agentHost: enforce sandbox policy on embedded file sources",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nFixes #353150\n\n## Summary\n\nThis change enforces the Agent Host sandbox filesystem policy (`readonlyPaths`, `readwritePaths`, and `deniedPaths`) on client-embedded attachments that come from real host files, specifically:\n\n1. **Disk-backed image files** attached via Add Context, drag-and-drop, or file pickers.\n2. **Dirty saved editors** (host files open with unsaved edits in VS Code) and **saved-file selections** embedded by Send Later.\n\nTruly ephemeral user input — clipboard pastes, screenshots, annotated images, `untitled:` buffers, and client-only laptop files sent to a remote host — continues to work as before. Sessions where sandboxing is off or where the backing file is readable keep the existing behavior with no workflow change.\n\n## Cause\n\n1. Unlike clean text files (which travel as `Resource` URIs), the client embeds disk image files (`_toImageAttachment`) and dirty saved editors (`_buildUnsavedEditorAttachment`) as `EmbeddedResource` bytes and omits the backing file URI.\n2. `AgentService` writes each `EmbeddedResource` into `\u003cuserData\u003e/agentSessionData/\u003csession\u003e/attachments/` as a verified host snapshot.\n3. Because the host could not see the backing file URI, `CopilotAgentSession` treated an attached `~/Desktop/shot.png` or dirty `~/Desktop/notes.txt` the same as a clipboard paste — inlining it as `{ type: 'blob' }` under managed `readonlyPaths: []` (or serving it from readable `attachments/` under `deniedPaths`).\n\n## Flow\n\n```mermaid\nflowchart TD\n    A[\"Client attaches image or dirty editor\"] --\u003e B{\"Is it backed by a real host file?\u003cbr/\u003e(!isPasted for images, not untitled:,\u003cbr/\u003eand maps to this host's file: URI)\"}\n\n    B --\u003e|\"No (clipboard paste, screenshot,\u003cbr/\u003euntitled:, or remote client-only file)\"| C[\"Send EmbeddedResource\u003cbr/\u003ewithout attachmentSourceUri _meta\"]\n    B --\u003e|\"Yes (host disk image, dirty saved file,\u003cbr/\u003eor Send Later saved-file selection)\"| D[\"Send EmbeddedResource with\u003cbr/\u003e_meta['vscode.agentHost.attachmentSourceUri']\"]\n\n    C --\u003e E[\"AgentService writes snapshot\u003cbr/\u003eto sessionData/attachments/\"]\n    D --\u003e E\n\n    E --\u003e F[\"CopilotAgentSession._toSdkAttachment\"]\n    F --\u003e G{\"Is sandbox enabled and does\u003cbr/\u003eattachment carry attachmentSourceUri?\"}\n\n    G --\u003e|\"No\"| H[\"Existing snapshot flow (#352888)\u003cbr/\u003e(skip inlining if snapshot path was denied;\u003cbr/\u003efile ref when readable; inline blob when blocked)\"]\n    G --\u003e|\"Yes\"| I{\"resolveBlockedSourcePath(sourceUri, realpath)\u003cbr/\u003eblocked by managed policy or deniedPaths?\"}\n\n    I --\u003e|\"No (source file allowed)\"| H\n    I --\u003e|\"Yes (source path or symlink target blocked)\"| J[\"Do not inline blob or send snapshot copy\u003cbr/\u003ePersist \u0026 apply snapshot path in deniedPaths if attachments/ is readable\u003cbr/\u003eSend { type: 'file', path: sourceUri } + blocked-path reminder\"]\n```\n\n## Changes\n\n- **Source-URI metadata (`agentSnapshotAttachmentMeta.ts`):** Add `AttachmentSourceUriMetadataKey` (`vscode.agentHost.attachmentSourceUri`), `toAttachmentSourceUriMeta`, and `readAttachmentSourceUri` (validating and normalizing host-space `file:` URIs).\n- **Client provenance (`agentHostSessionHandler.ts`, `scheduledChatRequest.ts`):**\n  - Add `_toHostSourceFileUri` using `resourceUris.fromAgentHost(URI.file('/'))` so host files are identified consistently across local (including Windows UNC `file://server/share/...`), Remote/WSL, and Remote Agent Host connections without tagging client-only or other-host URIs, and without rebasing to a worktree URI.\n  - Stamp `attachmentSourceUri` on non-pasted image files with a host file reference, dirty saved files, and saved-file selections in Send Later (`scheduledChatRequest.ts`). Leave pasted images, screenshots, annotated images, `untitled:` buffers/selections, and client-only files untagged.\n- **Host sandbox enforcement \u0026 persistence (`sandboxConfigForSdk.ts`, `sandboxPathGrant.ts`, `sessionSandboxPathService.ts`, `agentConfigurationService.ts`, `copilotSessionSandbox.ts`, `copilotAgentSession.ts`):**\n  - Add `resolveBlockedSourcePath` to check both the lexical `sourceUri` and its canonical `realpath` target against effective `deniedPaths`, `readonlyPaths`, and `readwritePaths` (respecting managed `readwritePaths` on secondary workspace roots, expanding `~`, escaped `$$`, `${VAR}`, `$VAR`, and Windows `%VAR%` in a single pass, and canonicalizing containing readable roots for symlinked roots such as macOS `/var` -\u003e `/private/var`).\n  - Add `extraDeniedPaths` (with `$` escaping) to `buildSandboxConfigForSdk`, persist denied snapshot paths in `ISessionSandboxPaths.deniedPaths` via `SessionSandboxPathService.denyPath` so resumed sessions after a host restart keep blocked copies unreadable when `attachments/` is otherwise readable, and guard `_tryInlineHostSnapshot` with `isDeniedSnapshotPath`.\n  - In `CopilotAgentSession._toSdkAttachment` (for both main turns and steering, covering both host snapshots and raw `EmbeddedResource` fallbacks), gate source-URI enforcement on `this._sandbox.isEnabled()`, replace blocked source-backed attachments with `{ type: 'file', path: sourcePath }`, skip blob inlining and `virtualSessionFs` copying, and report the blocked path in `_sandboxBlockedAttachmentReminder`.\n\n## How to Test\n\n1. Configure a managed sandbox policy with `readonlyPaths: []` (`allowBypass: false`) in `managed-settings.json`, and start a Copilot Agent Host chat.\n2. Attach an image file outside the workspace (for example `~/Desktop/shot.png`) via **Add Context** and ask the agent to describe it.\n   - Verify the image is **blocked** by policy, matching a text file from the same folder.\n3. Open a text file outside the workspace (for example `~/Desktop/notes.txt`), make an unsaved edit (dirty buffer), attach it, and ask the agent to read it.\n   - Verify the dirty saved file is **blocked** by policy.\n4. Paste an image from the clipboard (`Ctrl+V` / `Cmd+V`) and attach an **Untitled** unsaved editor.\n   - Verify both remain **readable** by the agent.\n5. *(Optional)* Remove the managed policy, set user `deniedPaths` to a specific folder (for example `~/Confidential`), attach an image from that folder, and reload/resume the session.\n   - Verify the image is blocked and its snapshot copy in `attachments/` stays in `deniedPaths` both live and after restart/resume.\n\n## Verification\n\n- `node --experimental-strip-types build/hygiene.ts` on all 13 modified files (and husky pre-commit hook): passed (0 errors, 0 warnings).\n- `node build/next/index.ts transpile`: passed.\n- `npm run typecheck-client`: 0 errors in our changes across all modified files (only pre-existing local `node_modules` `@microsoft/copilot-sdk` version-skew errors).\n- `.\\scripts\\test.bat --reporter dot --run src/vs/platform/agentHost/test/common/sandboxPathGrant.test.ts --run src/vs/platform/agentHost/test/node/sandboxConfigForSdk.test.ts --run src/vs/platform/agentHost/test/node/sessionSandbox.test.ts --run src/vs/platform/agentHost/test/node/agentHostSessionStateStore.test.ts --run src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts --run src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts --run src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts --run src/vs/workbench/contrib/sessions/test/common/scheduledChatRequest.test.ts`: 3,560 passing, 0 failing (1 pre-existing pending).\n- `.\\scripts\\test.bat --reporter dot --run src/vs/platform/agentHost/test/node/workspaceSandboxPathService.test.ts`: 17 passing, 0 failing.\n- `.\\scripts\\test.bat --reporter dot --run src/vs/platform/agentHost/test/node/agentService.test.ts --grep \"attachment|workspace sandbox\"`: 30 passing, 0 failing.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353240",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dileepyavan",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "4cc093617b9f3097ea554c1af7f66ce36ca551c5",
+    "HeadRef": "DileepY/fix-353150-embedded-source-uri",
+    "HeadSHA": "0d187423eb1f5fb1336f00f32b15b45a83ae3790",
+    "CreatedAt": "2026-12-11T20:52:31Z",
+    "UpdatedAt": "2026-12-12T22:45:49Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-27AF04C1C968",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts",
+      "Side": "RIGHT",
+      "Line": 157,
+      "Severity": "medium",
+      "Confidence": 0.99,
+      "ConfidenceRationale": "Both collections' ownership, append-only growth, and merge path are explicit. The unchanged-config comparison happens only after _computeConfig, proving warm sends still pay the CPU cost. Measured duration and typical history size are unknown, not the quadratic mechanism.",
+      "PerformanceCategory": "cpu",
+      "MechanismFamily": "repeated-work",
+      "PerformanceResource": "Repeated denied-list array allocations, environment-policy expansion, and path normalization/comparison",
+      "PerformanceScaling": "With H blocked snapshots accumulated in the current SDK session, all H appear in both the persisted denied Set and extraDeniedPaths. Scanning to each matching entry performs at least H*(H+1)/2 comparisons per rebuild, plus H arrays of roughly H entries. UUID snapshot paths prevent deduplication by original source. After host restart the live map starts empty, so this particular quadratic term resets.",
+      "PerformanceOutcome": "Quadratically increasing synchronous path-processing/allocation work and pre-send latency in the Agent Host.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "There was no extraDeniedPaths reconciliation loop or per-blocked-snapshot denied history in sandbox config building; this duplicate historical-set scan was absent.",
+      "ChangedBehavior": "Every sandbox config rebuild reconciles two overlapping collections of historical snapshot denials with a nested linear scan and repeated policy expansion/path normalization.",
+      "CausalDiffEvidence": "The new extraDeniedPaths loop at sandboxConfigForSdk.ts:153-170 scans and renormalizes [...denied] at line 157 for every entry. copilotSessionSandbox.ts:651-654 passes all live denied snapshots even though getSessionSandboxConfig has already merged the same persisted paths into denied.",
+      "Title": "Index normalized denied paths before merging snapshot restrictions",
+      "Impact": "Long-running chats that accumulate many blocked snapshots spend increasing synchronous Agent Host CPU time rebuilding policy before subsequent turns, including turns with no new attachments; the unchanged-config RPC optimization does not avoid this work.",
+      "Evidence": "addDeniedSnapshotPath appends each new UUID-specific snapshot to _deniedSnapshotPaths and persists it. getSessionSandboxConfig composes persisted deniedPaths through resolveSessionSandboxPaths before _computeConfig passes the entire live map again as extraDeniedPaths. buildSandboxConfigForSdk:157 then materializes/scans the denied Set and calls normalizeComparablePolicyPath repeatedly. _updateConfig computes the configuration at copilotSessionSandbox.ts:762 before comparing serialized state at 783, and _prepareSdkTurn invokes applyConfig on every main turn.",
+      "Recommendation": "Build normalized comparison Sets once per config rebuild for denied/read-only/read-write entries and update them as entries are added or removed, rather than rescanning and re-expanding the full denied collection for every snapshot."
+    },
+    {
+      "ID": "PERF-0F3321D64A86",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts",
+      "Side": "RIGHT",
+      "Line": 8937,
+      "Severity": "medium",
+      "Confidence": 0.98,
+      "ConfidenceRationale": "The full awaited chain and both per-session sequencers are visible in repository code. The state store explicitly flushes Immediate writes before returning, so Promise.all cannot make these writes concurrent. The absolute delay depends on database/storage speed and attachment count.",
+      "PerformanceCategory": "io",
+      "MechanismFamily": "missing-coalescing",
+      "PerformanceResource": "Central session-state writes, immediate legacy metadata flushes, and serialization of the complete session sandbox-path list",
+      "PerformanceScaling": "B newly blocked snapshots have distinct UUID paths, so deduplication retains all B and issues B serialized update/flush cycles. With H existing denials, the successive complete JSON values contain H+1 through H+B entries, totaling O(B*H+B^2) serialized path entries.",
+      "PerformanceOutcome": "Additional serialized database I/O and growing pre-send latency for a multi-attachment request.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "The same request performed the existing parallel snapshot writes/conversions, but attachment conversion did not write session sandbox-path metadata or wait for these B immediate persistence cycles.",
+      "ChangedBehavior": "A batch of blocked source-backed snapshots now queues and awaits one full session-policy persistence operation per snapshot instead of aggregating the policy change for the message.",
+      "CausalDiffEvidence": "The added await this._sandbox.addDeniedSnapshotPath(uri) at copilotAgentSession.ts:8937 runs inside each attachment conversion and reaches the newly added denyPath method, which independently calls _save for every distinct snapshot.",
+      "Title": "Persist blocked snapshot denials once per attachment batch",
+      "Impact": "Attaching multiple small dirty files or saved-file selections that policy blocks delays the response explaining the block by the sum of all metadata writes and mirror flushes, and holds up other persistence for that owning session.",
+      "Evidence": "addDeniedSnapshotPath awaits SessionSandboxPathService.denyPath (copilotSessionSandbox.ts:534-546). denyPath calls _save, whose SequencerByKey queues a full JSON policy update using SessionStateMirrorFlush.Immediate (sessionSandboxPathService.ts:54-62,76-85). AgentHostSessionStateStore.update/runExclusive writes central state and awaits _flushLocked before releasing the session (agentHostSessionStateStore.ts:251-257,309-311); _flushLocked applies legacy metadata and records mirrored state. _toSdkAttachments awaits every conversion before either main-turn or steering send.",
+      "Recommendation": "Collect the blocked snapshot paths for the message, publish their combined restriction, and persist the final combined policy once. Await that single durable update before sending/applying the required sandbox restriction, retaining the current fail-closed behavior."
+    },
+    {
+      "ID": "PERF-B9F78833B113",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts",
+      "Side": "RIGHT",
+      "Line": 351,
+      "Severity": "medium",
+      "Confidence": 0.98,
+      "ConfidenceRationale": "The production resolver is promisify(fs.realpath), attachment conversion is awaited by both main-turn and steering sends, and session snapshot denials are merged into the effective list. Promise.all parallelizes attachments, not the denied roots within each attachment. Duration depends on filesystem latency and history size.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "boundary-fanout",
+      "PerformanceResource": "fs.realpath calls for effective denied roots, including deleted snapshot paths",
+      "PerformanceScaling": "For A source-backed attachments that pass lexical checks and have resolvable sources, and D distinct absolute denied roots that do not match, this adds A*D root lookups plus A source lookups. Each attachment waits through D roots serially; attachments run concurrently. D includes distinct historical snapshot denials, not just user-configured directories.",
+      "PerformanceOutcome": "Excessive filesystem I/O and added pre-send latency that grows with denial history; no warm application-cache improvement.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Source-backed embedded attachments followed snapshot/blob conversion without canonicalizing the backing source or enumerating denied roots through filesystem calls. Existing snapshot-containment checks did not perform per-denied-root lookups.",
+      "ChangedBehavior": "Each source-backed attachment independently canonicalizes the entire effective denied-path list, sequentially, with no sharing of successful or failed lookups across attachments or sends.",
+      "CausalDiffEvidence": "The new resolveBlockedSourcePath loop at sandboxConfigForSdk.ts:346-359 awaits resolveRealPath for every absolute denied root. copilotAgentSession.ts:8904/8930 now awaits this helper for every source-backed attachment before sending; these root lookups did not exist before the diff.",
+      "Title": "Coalesce denied-root realpath checks within each send",
+      "Impact": "Sending otherwise allowed disk images or dirty saved buffers becomes progressively slower in a session with many previous blocked snapshots, or with a sizeable denied-path policy. Main turns and steering must wait for these filesystem lookups, including nonexistent historical copies and potentially slow network-mounted roots.",
+      "Evidence": "_toSdkAttachments uses Promise.all over attachments (copilotAgentSession.ts:8799), but resolveBlockedSourcePath awaits the source lookup and then each denied-root lookup in a for loop (sandboxConfigForSdk.ts:335-359). getSessionSandboxConfig merges persisted session deniedPaths into that list (sessionSandbox.ts:53-59). Blocked snapshot paths are UUID-specific and persisted even after successful deletion (copilotAgentSession.ts:8936-8937), so later allowed attachments repeatedly perform failed realpath lookups for the growing history as well as configured roots.",
+      "Recommendation": "Share a short-lived realpath promise map across one attachment-conversion batch, including failed lookups, and resolve the distinct policy roots with bounded concurrency. Recreate it for subsequent sends or policy changes so symlink changes remain observable."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "missing-coalescing",
+      "repeated-work",
+      "serialization-allocation",
+      "cache-lifecycle",
+      "concurrency-burst",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Capture immediate or Send Later context from host disk images, dirty saved editors, and saved-file selections, including local/remote URI mapping.",
+        "CriticalPath": "Client attachment construction and existing content capture must finish before the message is handed to the host. The diff adds synchronous URI mapping and small provenance metadata, not content reads or image transformations.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/sessions/common/scheduledChatRequest.ts:captureScheduledChatRequest",
+            "Operation": "Existing readSelection calls and fallback readFile for images without bytes.",
+            "Cardinality": "One existing selection/document read per embedded text entry, and at most one existing fallback read per image missing bytes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same content reads occurred before this diff; reference lookup was moved but does not issue another read.",
+            "CriticalPathEffect": "Awaited during scheduled capture."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts:_toImageAttachment/_buildUnsavedEditorAttachment; src/vs/platform/agentHost/node/agentService.ts:_writeAndRewrite",
+            "Operation": "Existing base64/protocol transfer and snapshot writing, now carrying a source URI metadata string.",
+            "Cardinality": "Existing one message transfer containing A entries, with one UUID snapshot write per embedded attachment.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same payload encoding, transfer, and snapshot writes; no backing source metadata.",
+            "CriticalPathEffect": "Existing prerequisite to host attachment conversion."
+          }
+        ],
+        "ScalingInput": "A attached entries, their existing reference lists, and existing image/text payload sizes. Metadata grows with source-path length, not payload size.",
+        "EffectiveConcurrency": "Immediate conversion retains its existing scheduling; Send Later retains its existing sequential attachment loop and awaited content reads. URI mappers are synchronous in-memory transformations.",
+        "CacheBehavior": "No new cache. Existing image bytes are reused when present; readFile remains the fallback only when bytes are unavailable. Metadata stamping adds neither a content cache miss nor a second read.",
+        "MechanismConfidence": "High: inspected URI mapper implementations, capture branches, changed tests, and host rewrite behavior.",
+        "MagnitudeUncertainty": "Payload and reference-list sizes vary, but the added client-only metadata work is small and has no independently established expensive scaling mechanism.",
+        "Verdict": "No client-side finding; provenance metadata alone does not establish a performance regression."
+      },
+      {
+        "Scenario": "Send otherwise allowed source-backed images or dirty buffers through an enabled sandbox, on main turns or steering, including after previous blocked attachments.",
+        "CriticalPath": "_toSdkAttachments must finish source-policy validation before _prepareSdkTurn or the steering SDK send. Each allowed source waits for its own canonical path and all applicable denied-root lookups.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts:resolveBlockedSourcePath; src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_realpath",
+            "Operation": "promisify(fs.realpath) on the source, each absolute denied root, and conditional containing readable roots.",
+            "Cardinality": "For allowed, resolvable sources with nonmatching denies: A source calls plus A*D denied-root calls, and at most A*R conditional readable-root calls. Lexically blocked sources return before these calls.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No backing-source or per-denied-root realpaths on this path. Existing snapshot-containment checks only canonicalized the copy and matching attachment directory.",
+            "CriticalPathEffect": "All are awaited before attachment conversion completes; denied roots are serialized per attachment."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_tryInlineHostSnapshot/_readSelectedText/virtualSessionFs handling",
+            "Operation": "Existing containment checks, bounded inline snapshot reads, selection reads, or virtual-filesystem copying after source validation allows the attachment.",
+            "Cardinality": "Existing per-applicable-attachment work. Inline reads are size-limited; virtual writes occur only for virtual-runtime mappings.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same snapshot/blob/selection/virtual-copy branches without prior backing-source policy validation.",
+            "CriticalPathEffect": "Still awaited as before; the new source checks precede these operations."
+          }
+        ],
+        "ScalingInput": "A source-backed attachments passing lexical checks; D absolute effective denied entries after existing exact-string Set deduplication, including H distinct historical UUID snapshot paths; R containing readable roots for the conditional managed-symlink check.",
+        "EffectiveConcurrency": "Promise.all starts A attachment chains without an application limiter. Within each chain, the source realpath is followed by D serial denied-root realpaths and conditional serial readable-root checks. Filesystem implementation limits do not coalesce duplicate requests.",
+        "CacheBehavior": "No application-level sharing of successful or failed realpaths across attachments or turns. OS metadata caches can reduce duration but not issued call count. Deleted snapshots remain denied and generate repeated failed lookups. Certificate diagnostics separately use a runtime/auth/credential-keyed cache, including errors, so filesystem changes do not multiply certificate probes.",
+        "MechanismConfidence": "High: traced both send callers, production fs.realpath assignment, effective policy composition, historical UUID persistence, and absent coalescing.",
+        "MagnitudeUncertainty": "Actual filesystem latency, policy size, and accumulated denial history are not measured; network mounts and nonexistent historical paths can increase the delay.",
+        "Verdict": "Reported repeated denied-root filesystem fan-out. Required canonical policy enforcement can be preserved with per-batch lookup sharing and bounded root concurrency."
+      },
+      {
+        "Scenario": "Reject multiple source-backed snapshots blocked by managed allowlists or deniedPaths, including steering and raw embedded fallback.",
+        "CriticalPath": "Blocked host snapshots undergo canonical containment verification, deletion, and awaited denial persistence before conversion returns. Main turns then apply sandbox config; steering applies newly dirty restrictions, strictly when failed deletion leaves a readable copy. Raw EmbeddedResource fallback has no snapshot deletion or persistence.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_isWithinSessionAttachmentDirectory/_deleteBlockedSnapshotCopy",
+            "Operation": "Verify the snapshot lies canonically under known attachment storage, then delete the blocked copy.",
+            "Cardinality": "Up to two realpath calls for each lexically matching attachment root per snapshot, at most 2*B*K, plus B delete attempts. Nonmatching roots do not call realpath.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Containment was used only when inline fallback was needed; copies were not deleted on this branch and could be read/inlined.",
+            "CriticalPathEffect": "Awaited before denial publication/persistence. Existing content reads or virtual copies are skipped for blocked attachments."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/sessionSandboxPathService.ts:denyPath/_save; src/vs/platform/agentHost/node/agentHostSessionStateStore.ts:update/runExclusive/_writeCentral/_flushLocked",
+            "Operation": "Persist the full sandbox paths JSON in central state, immediately mirror metadata to applicable legacy storage, and record mirrored state.",
+            "Cardinality": "B distinct update/flush cycles, serialized for one owner. JSON values contain H+1 through H+B paths, totaling O(B*H+B^2) serialized entries. A cold load may additionally read the key; warm loaded paths avoid this read.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The request already wrote attachment snapshots, but conversion did not write or flush sandbox-path metadata for them.",
+            "CriticalPathEffect": "Every conversion awaits its own save, so Promise.all waits through all B serial cycles before send."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts:_updateConfig; src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts:applySandboxConfig",
+            "Operation": "Push changed permissions.sandbox using session.rpc.options.update and query sandbox host support through diagnostics.",
+            "Cardinality": "The originating chat aggregates restrictions into one post-conversion config application, not one per blocked attachment. Steering with only host snapshots skips the existing ordinary-resource pre-grant update. Other live chats receive per-denial config notifications but only differing computed configs are sent. Enabled config applications retain the existing host-support query.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Main-turn applyConfig and diagnostics already ran, but blocking snapshots did not dirty denied-path policy or add the steering post-conversion application. Ordinary attachment pre-grant behavior is unchanged.",
+            "CriticalPathEffect": "Originating sandbox update and host-support diagnostics are awaited; certificate diagnostics are started without awaiting completion."
+          }
+        ],
+        "ScalingInput": "B newly blocked snapshots in one message, H previously denied snapshot paths, K known attachment roots, and C live sibling chats. UUID paths make B effective distinct entries even when original sources repeat.",
+        "EffectiveConcurrency": "B conversions run concurrently, and containment-root checks use firstParallel. Each matching root checks copy/root realpaths concurrently. All denial saves for the owning session are serialized by SessionSandboxPathService and the state store; there is no batch coalescing. SDK config pushes are serialized per sandbox instance. Sibling notifications can collapse to latest-state/equality checks, so B notifications do not imply B SDK RPCs per sibling.",
+        "CacheBehavior": "Existing exact denied snapshot paths are deduplicated and skip persistence, but newly created UUID snapshots do not hit that cache. Loaded session paths normally avoid a new metadata read; cold loading is sequenced. Successful deletion does not prevent adding the persisted denial. Certificate checks are cached by runtime/auth/credentials and run off the send critical path.",
+        "MechanismConfidence": "High: traced the complete await chain, per-key sequencers, actual central SQL write, immediate legacy flush, and SDK equality suppression.",
+        "MagnitudeUncertainty": "Small dirty text selections demonstrate new serialized storage latency without relying on large-image payload costs. Typical batch size, database speed, and sibling-chat count are unknown.",
+        "Verdict": "Reported missing batch coalescing for denial persistence. Deletion, strict denial ordering, and persistence are intentional policy enforcement; the finding targets unnecessary per-item durable updates, not the enforcement requirement."
+      },
+      {
+        "Scenario": "Continue a warm chat after many blocked snapshots, including sending a plain turn with no new attachments.",
+        "CriticalPath": "Every main turn calls _prepareSdkTurn and applyConfig; _computeConfig fully rebuilds sandbox policy before unchanged-config comparison can suppress the SDK update.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts:buildSandboxConfigForSdk:153-170; src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts:_computeConfig/_updateConfig",
+            "Operation": "Repeatedly allocate the full denied array and expand/normalize entries for each live extra denial, then serialize the rebuilt config.",
+            "Cardinality": "At least H*(H+1)/2 normalized equality comparisons and H arrays of roughly H elements per rebuild when the same H denials appear in both collections; final serialization is O(H).",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No live snapshot-denial map or extraDeniedPaths reconciliation loop; this historical duplicate-set scan was absent.",
+            "CriticalPathEffect": "Synchronous work before the send-path config equality test, even when no RPC is necessary."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts:_updateConfig; src/vs/platform/agentHost/node/copilot/copilotSandboxDiagnostics.ts:update",
+            "Operation": "Unchanged SDK configuration suppression and existing sandbox.getHostSupport diagnostics.",
+            "Cardinality": "Zero options.update calls when serialized policy matches; one existing host-support query per enabled config application. Certificate background probes are cache hits when runtime/auth/credentials are unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same equality suppression and enabled-sandbox host-support diagnostics, without the new quadratic rebuild work.",
+            "CriticalPathEffect": "Suppressed update does not avoid the new CPU cost; host-support diagnostics retain their existing await and timeout behavior."
+          }
+        ],
+        "ScalingInput": "H distinct blocked snapshot paths accumulated during the current SDK session, all present in both the live denied map and persisted effective policy. The map contains no large payload bytes.",
+        "EffectiveConcurrency": "Policy merging, normalization, array copying, and JSON comparison run synchronously in the Agent Host inside the sandbox config sequencer. Concurrent config requests queue rather than run CPU work in parallel.",
+        "CacheBehavior": "_appliedConfig avoids unchanged options.update RPCs only after the rebuild. It does not cache normalized comparison sets. Both positive persisted state and the live map retain the same H entries for the SDK session lifetime. Certificate diagnostics ignore filesystem policy in their cache key.",
+        "MechanismConfidence": "High: both overlapping collections and their composition are explicit, and the unchanged-config comparison is downstream of the nested scan.",
+        "MagnitudeUncertainty": "History sizes and precise CPU durations are unmeasured; the impact is most relevant to long-lived chats with repeated blocked implicit/explicit disk context.",
+        "Verdict": "Reported quadratic normalized-path reconciliation. Did not report durable denials themselves as a leak because their lifetime serves intentional policy enforcement."
+      },
+      {
+        "Scenario": "Restart the host and resume a session with persisted denied snapshots, or reattach a previously denied copy without source metadata.",
+        "CriticalPath": "Sandbox preparation loads session paths before launch configuration. Persisted denial lookup must complete before inline/copy/selection handling, ensuring denied copies do not enter those expensive content paths.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts:prepare; src/vs/platform/agentHost/node/sessionSandboxPathService.ts:load",
+            "Operation": "Read the persisted sandbox paths key using readWithoutImport on a cold configuration state.",
+            "Cardinality": "Normally one key read when nonempty owner state is first loaded; warm callers skip it.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Session path grants were already loaded here; the diff adds denied paths to the same stored object, increasing payload size linearly with H.",
+            "CriticalPathEffect": "Awaited before sandbox launch configuration."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts:applyLaunchConfig; src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts:applySandboxConfig",
+            "Operation": "Apply sandbox launch config including persisted denial paths.",
+            "Cardinality": "One serialized config push per existing launch application, now with O(H) denial entries.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Launch pushed policy and session grants through the same API, without persisted snapshot denials.",
+            "CriticalPathEffect": "Launch prerequisite as before."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_toSdkAttachment/_tryInlineHostSnapshot",
+            "Operation": "Persisted denial guard skips snapshot content reads, virtual copying, or inline conversion; later allowed source-backed attachments still canonicalize all effective denied roots.",
+            "Cardinality": "Zero snapshot-content reads for an already denied copy; later allowed source-backed conversion performs the A*D lookups detailed in the allowed-source scenario.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "A denied copy without source metadata was not recognized by this persisted-denial guard; source-policy root lookups did not occur.",
+            "CriticalPathEffect": "Guards avoid unnecessary content I/O; newly introduced denied-root lookups remain on later send paths."
+          }
+        ],
+        "ScalingInput": "H persisted UUID-specific denied paths and A later attachments. The live _deniedSnapshotPaths map starts empty after host restart.",
+        "EffectiveConcurrency": "Load and persistence are serialized per owning session. Launch config application is serialized per sandbox. Subsequent source-backed attachment conversions retain parallel attachment chains and serial denied-root checks.",
+        "CacheBehavior": "Loaded nonempty session paths are held by AgentConfigurationService and reused across chats. Direct live-map denial hits are constant-time; persisted-only checks scan H entries. After restart the live map is empty, so the extraDeniedPaths quadratic term resets, but persisted denials still contribute to D in future source-policy filesystem checks. Certificate status uses its independent runtime cache.",
+        "MechanismConfidence": "High: load cache, persisted list, new guards, and live-map reset semantics are visible in code and changed resume tests.",
+        "MagnitudeUncertainty": "Persisted policy size depends on session history. No additional finding for the required linear launch payload or intentional persisted deny checks.",
+        "Verdict": "Resume preserves necessary policy state; the previously reported denied-root fan-out also applies after restart, but the live-map quadratic reconciliation is not attributed to an empty post-restart map."
+      },
+      {
+        "Scenario": "Sandbox-disabled sessions and truly ephemeral or client-only attachments: clipboard images, screenshots, untitled text, and local laptop files sent to a different host.",
+        "CriticalPath": "Existing message conversion, snapshot writing, and normal SDK preparation. Source-policy filesystem checks are gated by sandbox enablement and validated host source metadata.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_writeAndRewrite; src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_tryInlineHostSnapshot/virtualSessionFs handling",
+            "Operation": "Existing embedded snapshot writes and conditional inline reads or virtual-runtime copies.",
+            "Cardinality": "Same existing per-applicable-attachment operations; new blocked-source deletion/persistence is not reached.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same snapshot/blob/file conversion, without the new inexpensive metadata and enablement checks.",
+            "CriticalPathEffect": "Awaited where previously awaited."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts:_updateConfig; src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:sendSteering",
+            "Operation": "Existing SDK configuration and message sending.",
+            "Cardinality": "Unchanged configuration comparison and message-send count; no per-attachment sandbox persistence for these branches.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same SDK calls for the same enabled/disabled configuration and attachments.",
+            "CriticalPathEffect": "Existing send/prepare boundaries only."
+          }
+        ],
+        "ScalingInput": "A attachments and existing payload bytes. Host-snapshot and normal Resource entries perform extra synchronous enablement/denial checks, but no new source realpath calls when metadata is absent or sandboxing is disabled.",
+        "EffectiveConcurrency": "Existing Promise.all attachment conversions; existing virtual-filesystem or content-read behavior is preserved. No new subprocess or network operation was found in the changed client URI helpers or these gated branches.",
+        "CacheBehavior": "No source-validation cache is needed on paths that do not invoke source validation. Existing snapshot inline limits and certificate cache remain intact.",
+        "MechanismConfidence": "High: inspected client stamping exclusions, host metadata parser, enablement gates, and existing conversion branches.",
+        "MagnitudeUncertainty": "No meaningful newly introduced expensive operation was established for these branches; existing payload costs were not treated as diff-caused regressions.",
+        "Verdict": "No separate finding."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all 15 changed files and all diff pages against base 4cc093617b9f3097ea554c1af7f66ce36ca551c5. Submitted three medium-severity, high-confidence performance findings: uncoalesced denied-root realpath fan-out, serialized per-snapshot immediate persistence, and quadratic duplicate denial reconciliation. Traced capture, main sends, steering, blocked/raw fallback, warm history, restart/resume, disabled/ephemeral cases, diagnostics, and certificate caching. Findings are static code mechanisms; magnitudes are not benchmarked. No concrete performance-regression fix/provenance candidate was established."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-13T13:42:51.713748132Z",
+    "CompletedAt": "2026-12-13T13:47:35.777366103Z",
+    "WallClockMilliseconds": 284063,
+    "ModelCalls": 22,
+    "InputTokens": 2096854,
+    "OutputTokens": 13082,
+    "TotalTokens": 2109936,
+    "ReasoningTokens": 3186,
+    "CacheReadTokens": 1962565,
+    "CacheWriteTokens": 134223,
+    "APIDurationMilliseconds": 254418,
+    "ToolCalls": 90,
+    "NanoAIUnits": 66276600000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1962565,
+      "cache_write": 134223,
+      "input": 66,
+      "output": 13082
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
