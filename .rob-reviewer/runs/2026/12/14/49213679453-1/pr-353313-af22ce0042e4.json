@@ -1,0 +1,289 @@
+{
+  "PullRequest": {
+    "Number": 353313,
+    "Title": "secrets: send a stored secret to the other windows right away",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nRefs #345774. Follow-up to #352863 (`ExtensionContext.withLock`).\n\n## The problem\n\n`context.secrets.store()` resolved as soon as the value was in the window's own copy of the storage. Other windows of the same application could read it only about 230 ms later, for two reasons:\n\n1. A window sends its changes to the main process 100 ms after its last change.\n2. The main process announces changes to the windows 100 ms after the last change.\n\nWith `ExtensionContext.withLock` this matters. The next holder gets the lock a few milliseconds after the previous holder released it, and reads the secret the previous holder has just replaced. For a refresh token that can be used once, that is the failure in #345774.\n\n## The change\n\nA secret no longer waits with the window's other changes. The window stores it in its own copy, sends it to the main process on its own, and the main process tells every window right away.\n\n- **`IStorageService.writeThrough(key, value, scope, target)`** (new). Like `store`, for callers that need other windows to get the value without the two delays. The returned promise resolves once the main process has the value and has sent the change to the windows. Storage services other than the desktop one implement it as plain `store`.\n- **`RemoteStorageService.writeThrough`**. Stores the value in the window like `store` does, removes it from the changes of the window that wait to be written, and sends that one value with the existing `updateItems` command, asking in the same request for the announcement. If the value cannot be sent, the promise rejects and the value is not written later either.\n- **Storage channel: `announce` on an `updateItems` request** (new, optional). Announces the changes collected so far for that storage at once. To make that possible, the channel collects changes with a `RunOnceScheduler` instead of `Event.debounce`. Ordinary changes are still announced 100 ms after the last one.\n- **`Storage.discardPending(key)`** (new). Removes the change of a key from the changes that wait to be written. Without this, the window would write the value a second time 100 ms after its last change, and replace what another window has stored meanwhile. `flushPending` now also releases `whenFlushed` waiters when there is nothing left to flush.\n- **Storage channel: a removed key is announced as removed.** To announce changes, the channel read each changed key with `get`. For the shared application storage that read brings a key back from the application storage it was moved from, if that storage still has it. The channel now reads `items`. This also happens on `main`, when a window removes a key it has just moved before it has written the removal from the application storage. For every other storage the two reads are the same.\n- **`BaseSecretStorageService`** uses `writeThrough` for every write, including the removal of a secret that cannot be decrypted.\n\nThe lock grant and the change announcement travel from the main process to a window on the same IPC connection, and the announcement is sent before the storing window's `store()` resolves. So the next holder's storage has the value before its lock is granted.\n\nThat ordering is the guarantee. `store()` does not wait until the other windows have applied the change: a window that reads without waiting for something the main process sends it later, such as a lock grant, can still read the previous value for as long as the message takes to arrive (locally, one read of the old value and then the new one after 17 to 44 ms).\n\n## Behavior changes\n\n- `secrets.store()` and `secrets.delete()` resolve after one round trip to the main process. Locally that was 3 to 19 ms instead of 2 to 5 ms.\n- They reject when the value cannot be sent to the main process. The storing window then reads the value, but the main process and the other windows do not have it, and it is not written later. On `main`, a write that fails is dropped the same way, without telling the caller.\n- **A window that is shutting down still saves a secret.** A window closes its storage when shutdown starts, and a lock task gets time to finish after that. On `main`, what the task stores then is dropped without an error. With this change it reaches the main process and the other windows, because `writeThrough` does not depend on the window's storage being open. This is an exception to \"a closing window writes nothing\", so it needs a decision from the storage owner. Nothing changes about when or how a window closes its storage.\n- Secrets stored in quick succession are announced one by one. In a run that stored 300 secrets in a row, the main process announced 301 times where `main` announces once. For ordinary storage changes the count was the same (20 updates of an extension's global state: 20 and 20; idle for 30 s: 3 and 3).\n\nNot changed: `store`, `remove`, `flush`, `onWillSaveState`, and both 100 ms delays for everything that is not written through.\n\n## Left alone\n\n- `secrets.keys()` in another window lists a brand-new key only after the regular delay (about 240 ms locally), because the record of key targets is still written the regular way. `get()` returns the value right away.\n- A brand-new key that is first stored by a window that is shutting down can be read, but `keys()` does not list it until the key is stored again.\n- On Windows, the GitHub sign-in is moved from the application storage to the shared application storage the first time a window reads it. Two windows that both do that within about 200 ms can still put the moved value back over a newer one. On `main` that happens when the second window first reads within about 150 ms after the write, with this change when it first reads within 100 ms before the write. Each window decides on its own what to move; only the main process could decide that safely, and that is not part of this change.\n- If sending the secret to the main process fails right after a window has moved that key (the GitHub sign-in case above), the moved value is no longer waiting to be written, while its removal from the old place still is. The secret is then in neither place on disk, and only the storing window reads the new value. It takes the first read of the key and a failed call together, and a failed call most likely means the main process is gone.\n- Web: secrets there are in memory or go to the embedder's provider.\n- `ExtensionContext.globalState` has the same delay between windows and is not part of this change.\n\n## How to test\n\nUnit tests:\n\n```\nscripts\\test.bat --run src/vs/base/parts/storage/test/common/storage.test.ts --run src/vs/platform/storage/test/electron-main/storageMainService.test.ts --run src/vs/platform/storage/test/common/storageService.test.ts --run src/vs/platform/secrets/test/common/secrets.test.ts\n```\n\nResult: 53 passing. The tests under `across windows` connect window-side storage services to the real storage channel and the real extension lock service through `ChannelServer` and `ChannelClient`, on a connection where every message takes a few milliseconds.\n\nTwo tests, `storage channel announces the changes of a storage in one message, 100ms after the last change` and `storage channel announces a change to every listener of that storage, and to no other`, only use what the channel had before this change. They also pass on the commit before this branch, to show that ordinary changes are announced as before.\n\nManually, with two windows of one instance and an extension that uses `context.secrets` and `context.withLock`:\n\n1. In window A, store a secret. In window B, read it right after A's `store()` resolved: B gets the new value.\n2. Let A take the lock and store a secret as its last step, while B waits for the lock and reads the secret as its first step: B reads what A stored.\n3. Close a window while its lock task is running and stores a secret as its last step: the other window has the secret afterwards.\n\nLocal results on Windows, `main` against this branch:\n\n| | `main` | This branch |\n|---|---|---|\n| Another window reads a new secret after | 229 to 256 ms | 17 to 44 ms |\n| 299 lock handoffs across three windows that read the wrong value | 299 | 0 |\n| Slowest `store()` while an extension updates its global state every 5 ms | 5 ms | 19 ms |\n| GitHub sign-out in one window, seen in another window after | 419 ms | 56 to 63 ms |\n\nAlso checked live on this branch: two windows with remote extension hosts (199 handoffs, none wrong), the Agents window noticing a GitHub sign-out in an editor window, the last window closing during a lock task, and a GitHub sign-in that is moved to the shared storage on first read.\n\nOther suites: the smoke suite passes. The node integration tests and the `api-folder`, `git` and `github-authentication` extension host suites have failures on my machine, and the same tests fail there with the storage and secrets files of `main`.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353313",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "TylerLeonhardt",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "b282b1ac7d9ade659e4789603d808dba7598f7d8",
+    "HeadRef": "tyler/secret-storage-propagation",
+    "HeadSHA": "af22ce0042e4793b70c22d54a09629aaaf7fd80b",
+    "CreatedAt": "2026-12-12T02:10:59Z",
+    "UpdatedAt": "2026-12-13T19:30:28Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "missing-coalescing",
+      "repeated-work",
+      "serialization-allocation",
+      "concurrency-burst",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Persisted extension secret writes/deletes and cross-window extension-lock handoff",
+        "CriticalPath": "Extension-host RPC enters MainThreadSecretState; set awaits encryption, then set/delete awaits writeThrough's main-process storage request. Main updates its cached value and sends announcements before answering. A subsequent lock release/grant follows that barrier. Neither recipient acknowledgement nor SQLite persistence is awaited.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostSecretState.ts:store/delete; src/vs/workbench/api/browser/mainThreadSecretState.ts:$setPassword/$deletePassword",
+            "Operation": "Send extension secret operation to its window-side service.",
+            "Cardinality": "One request/reply per API operation, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same extension-host RPC and per-extension ordering.",
+            "CriticalPathEffect": "Awaited by the extension operation."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/encryption/electron-browser/encryptionService.ts; src/vs/platform/encryption/electron-main/encryptionMainService.ts:encrypt",
+            "Operation": "Encrypt the secret using main-process Electron safeStorage; return serialized ciphertext.",
+            "Cardinality": "One encryption request per persisted set; none for delete. Initial encryption-availability check is lazy and shared by initialization.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same encryption IPC and ciphertext allocation.",
+            "CriticalPathEffect": "Encryption precedes writing, as before."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageService.ts:writeThrough",
+            "Operation": "Send one insert or deletion through updateItems with announce=true.",
+            "Cardinality": "One request/reply per writeThrough call, independent of whether storage initialization is already complete.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Local mutation resolved without awaiting storage IPC; a trailing 100ms window flush sent grouped pending changes.",
+            "CriticalPathEffect": "New awaited round trip before the operation resolves."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/storage/electron-main/storageIpc.ts:StorageChangeEmitter.sendPendingChanges; src/vs/base/parts/ipc/common/ipc.ts:event delivery",
+            "Operation": "Construct deduplicated changed/deleted collections and serialize an announcement for each subscribed connection.",
+            "Cardinality": "One announcement per listening connection for an actual changed value, also including any pending changes in that same storage. A no-change request without pending events does not announce.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same announcement boundary existed, but normally ran after a separate 100ms debounce rather than before the write response.",
+            "CriticalPathEffect": "Sending is before the update response; recipient processing is not acknowledged."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/base/parts/storage/common/storage.ts:doFlush/flushPending; src/vs/base/parts/storage/node/storage.ts:SQLiteStorageDatabase.updateItems",
+            "Operation": "Persist main-process pending changes in a SQLite transaction.",
+            "Cardinality": "Grouped by storage through the existing 100ms ThrottledDelayer, not one transaction per writeThrough call.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same main-process delayed persistence.",
+            "CriticalPathEffect": "Off the writeThrough response critical path."
+          }
+        ],
+        "ScalingInput": "Number of secret operations, ciphertext size, and number of windows subscribed to the affected application/application-shared storage.",
+        "EffectiveConcurrency": "MainThreadSecretState serializes all operations for one extension; BaseSecretStorageService additionally sequences per secret key. Different extensions/windows can have requests in flight concurrently. Main applies each request synchronously after shared initialization; persistence remains throttled per storage.",
+        "CacheBehavior": "Window and main caches remain authoritative for normal reads. Main storage.init is memoized; warm writes do not read a full database or snapshot. discardPending removes the window's duplicate deferred write. Receiving windows suppress events for unchanged cached values.",
+        "MechanismConfidence": "High: traced API sequencing, encryption registration, writeThrough, channel handling, cache updates, and delayed SQLite persistence.",
+        "MagnitudeUncertainty": "IPC latency, window count, ciphertext sizes, and consumer event-processing costs were not measured.",
+        "Verdict": "The added round trip and immediate announcements implement the required visibility/order guarantee. No independent redundant work, new full-storage read, per-secret SQL flush, or actionable unintended amplification was established."
+      },
+      {
+        "Scenario": "Bursts of secret writes/deletes and authentication cache updates",
+        "CriticalPath": "Each public extension secret operation must complete its main-process write-through barrier; later operations from that extension queue behind it. Built-in MSAL cache writes occur only when serialized cache content changes.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageService.ts:writeThrough; src/vs/workbench/api/browser/mainThreadSecretState.ts:_sequencer",
+            "Operation": "Issue storage updates and wait for their responses during a burst.",
+            "Cardinality": "N storage requests for N operations; operations from the same extension are serialized, even when the extension uses Promise.all. This is not an N-request concurrent burst from one extension.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Window storage coalesced pending mutations by key and sent a grouped request after its idle delay; API calls did not await that flush.",
+            "CriticalPathEffect": "Adds one local main-process round trip to each queued operation."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/electron-main/storageIpc.ts:StorageChangeEmitter.flush; src/vs/platform/storage/common/storageIpc.ts:BaseProfileAwareStorageDatabaseClient.onDidChangeStorage",
+            "Operation": "Broadcast actual changes to storage subscribers and update their cached values.",
+            "Cardinality": "Up to N announcements per subscribed connection for N changing writes, versus grouped final values during the old debounce interval. No-op changes with no pending events produce none.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Announcements were grouped after 100ms of inactivity.",
+            "CriticalPathEffect": "Announcement sending precedes each response; downstream extension processing is not awaited."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/microsoft-authentication/src/common/cachePlugin.ts:beforeCacheAccess/afterCacheAccess; src/vs/workbench/api/browser/mainThreadSecretState.ts",
+            "Operation": "Read changed token caches through existing secret APIs and encryption services.",
+            "Cardinality": "Dependent on actual relevant change notifications; the cache plugin filters by key and avoids storing unchanged serialized data. The originating window already emitted local secret changes before this PR.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same consumer read/encryption boundaries; other windows could receive fewer notifications for rapidly overwritten values.",
+            "CriticalPathEffect": "Consumer-specific cache reads run through existing queues; not part of the main storage acknowledgement."
+          }
+        ],
+        "ScalingInput": "Actual changed operations per extension, overwritten versus distinct keys, relevant token-cache payload size, and subscribed windows.",
+        "EffectiveConcurrency": "Per-extension sequencing prevents batching simultaneous public API calls at writeThrough itself and bounds their concurrency to one per extension; direct service calls remain per-key sequenced. Different extensions/windows are not globally limited.",
+        "CacheBehavior": "MSAL compares serialized content with its last read value before storing. Storage caches deduplicate unchanged values. Main SQLite writes still coalesce; there is no newly introduced per-operation disk transaction.",
+        "MechanismConfidence": "High for request counts and serialization, based on the public API queue and storage channel. No assumed N-way Promise.all concurrency.",
+        "MagnitudeUncertainty": "Real burst sizes and the cost of receiving-window authentication callbacks are workload dependent; no benchmark claims were adopted from the PR description.",
+        "Verdict": "Confirmed increased request/announcement frequency, but this is the explicit cross-window consistency scheduling change. No separate realistic high-confidence performance bug or behavior-preserving local correction was proven; do not report the intentional barrier as generic missing batching."
+      },
+      {
+        "Scenario": "Ordinary application/profile/global-state and workspace storage changes",
+        "CriticalPath": "Ordinary store/remove still updates the window cache immediately. Deferred persistence and announcements do not gate the ordinary API call.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageIpc.ts:BaseStorageDatabaseClient.updateItems",
+            "Operation": "Send grouped window pending inserts/deletions to main.",
+            "Cardinality": "One update per storage flush after the existing 100ms trailing delay; keys are grouped in maps/sets.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same grouping and flush delay.",
+            "CriticalPathEffect": "Normally off the caller's critical path; explicit flush/shutdown can wait."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/electron-main/storageIpc.ts:StorageChangeEmitter",
+            "Operation": "Announce deduplicated final changed values/deletions.",
+            "Cardinality": "One message per listening connection per debounce interval for application/shared/profile storage. Workspace storage has no announcements. A concurrent secret write can advance a pending announcement for its own storage.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Event.debounce collected the same per-storage events for 100ms after the last change.",
+            "CriticalPathEffect": "Still deferred 100ms absent an explicit announce request."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/base/parts/storage/common/storage.ts:flushPending; src/vs/base/parts/storage/node/storage.ts:SQLiteStorageDatabase.doUpdateItems",
+            "Operation": "Write grouped pending changes in SQLite transactions.",
+            "Cardinality": "Existing per-storage throttled batches and SQL parameter chunking.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same batching and SQL implementation.",
+            "CriticalPathEffect": "Off ordinary store/remove critical paths."
+          }
+        ],
+        "ScalingInput": "Pending events and distinct changed keys in each storage, plus subscribed windows; serialization traverses changed events, not the entire storage map.",
+        "EffectiveConcurrency": "Independent per-storage window flushers and main persistence throttlers; main announcement scheduling resets after every event, matching the prior debounce behavior.",
+        "CacheBehavior": "items is a direct cached Map accessor, not a snapshot or database fetch. Profile emitter maps and pending event accumulation existed before the change. Flush waiters are released when discardPending leaves no pending keys.",
+        "MechanismConfidence": "High: compared the removed debounce implementation with the scheduler and inspected items, pending maps, and persistence.",
+        "MagnitudeUncertainty": "Event volume and payload sizes vary; no runtime timings were collected.",
+        "Verdict": "Scheduler replacement preserves ordinary batching and has no demonstrated increased collection-wide work or retention. Existing profile-emitter lifecycle limitations are not introduced by this diff."
+      },
+      {
+        "Scenario": "Windows shared GitHub secret migration, deletion, and cold shared-storage initialization",
+        "CriticalPath": "First secret access resolves lazy encryption availability and existing storage initialization. Shared-key reads may migrate from the application's cached fallback. Shared-key writes/deletions then use the same new visibility barrier as other persisted secrets.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/storage/electron-main/storageMain.ts:ApplicationSharedStorageMain.doCreate; src/vs/base/parts/storage/node/storage.ts:getItems",
+            "Operation": "Open shared/application SQLite databases and load cached items on cold initialization.",
+            "Cardinality": "Once per storage initialization; initializePromise is shared across requests.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same database creation and initialization.",
+            "CriticalPathEffect": "Cold requests can wait; initialized windows normally have already awaited these operations."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/storage/electron-browser/storageService.ts:doInitialize; src/vs/platform/storage/common/storageIpc.ts:FallbackApplicationStorageDatabaseClient.getItems",
+            "Operation": "Load the existing application's fallback items for a Sessions window.",
+            "Cardinality": "One grouped fallback snapshot at window storage initialization, not per secret or announcement.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same fallback snapshot.",
+            "CriticalPathEffect": "On that window's existing storage initialization path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageService.ts:writeThrough; src/vs/platform/storage/electron-main/storageIpc.ts:StorageChangeEmitter.sendPendingChanges",
+            "Operation": "Write the shared secret and announce its cached value or deletion immediately.",
+            "Cardinality": "One update per explicit write-through operation; migration metadata and old-storage removal retain their ordinary deferred grouping.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The secret waited with ordinary pending changes; announcement serialization used get, which could invoke fallback migration.",
+            "CriticalPathEffect": "Awaited before the secret operation resolves."
+          }
+        ],
+        "ScalingInput": "The configured shared-secret allowlist currently contains the GitHub authentication key. Migration work scales with actually migrated keys and existing fallback snapshot size, not windows times all application keys per announcement.",
+        "EffectiveConcurrency": "Shared initialization is memoized. Secret operations use per-key sequencing, while separate windows can access their own fallback caches independently.",
+        "CacheBehavior": "MigratingStorage checks cached maps and tracks migrated keys. New announcement code reads items.get directly, avoiding fallback migration during serialization; it does not allocate a merged storage snapshot.",
+        "MechanismConfidence": "High: inspected MigratingStorage, native fallback setup, main shared-storage initialization, and direct items access.",
+        "MagnitudeUncertainty": "Cold database sizes and first-use timing vary; no measured performance consequence of the old migration side effect was established.",
+        "Verdict": "No introduced performance regression. The removed migration side effect is primarily a correctness repair; no sufficiently established historical performance regression was identified for fix-provenance reporting."
+      },
+      {
+        "Scenario": "A closing window finishes a lock task by storing a secret",
+        "CriticalPath": "The late task now sends the secret even after the renderer storage has closed, and awaits the main update/announcement response before completing or releasing its lock.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageService.ts:writeThrough/close",
+            "Operation": "Send a late update through the main-process storage channel independently of closed window storage.",
+            "Cardinality": "One storage request per late secret mutation; broadcasts go to remaining storage subscribers.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Closed renderer Storage.set/delete returned without scheduling persistence, dropping the late mutation.",
+            "CriticalPathEffect": "Adds one required main-process round trip to the late task; does not wait for receiver acknowledgements or disk."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/base/parts/storage/common/storage.ts:doClose/flushPending; src/vs/platform/storage/electron-main/storageMainService.ts:shutdown listeners",
+            "Operation": "Perform existing grouped close-time persistence and database close.",
+            "Cardinality": "Per storage being closed; no new close or optimize command per late mutation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same close-time flushing and database lifecycle.",
+            "CriticalPathEffect": "Existing shutdown persistence can be joined by lifecycle; the new writeThrough response itself does not await SQLite."
+          }
+        ],
+        "ScalingInput": "Number of late secret operations and remaining subscribed windows; usual task completion involves its final secret update.",
+        "EffectiveConcurrency": "Existing extension/key queues still order late operations; main database flushing remains throttled independently.",
+        "CacheBehavior": "Renderer closed-state guards and listener disposal remain intact. Main initialization remains memoized; writeThrough does not recreate a renderer storage cache.",
+        "MechanismConfidence": "High for the changed closed-window route, supported by implementation and added across-window tests.",
+        "MagnitudeUncertainty": "Frequency of late writes and main-process load during shutdown are unknown.",
+        "Verdict": "The newly awaited IPC intentionally replaces data loss during shutdown. No repeated cleanup, leaked resource, or newly introduced expensive database recreation was demonstrated."
+      },
+      {
+        "Scenario": "Web embedder secrets and encryption-unavailable/in-memory fallback",
+        "CriticalPath": "Browser embedder operations continue awaiting their provider; otherwise secrets use the local in-memory service. AbstractStorageService.writeThrough just performs the former store/remove operation.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "Secret operations and their local value sizes; no newly introduced cross-window boundary for these implementations.",
+        "EffectiveConcurrency": "Existing per-key embedder/base sequencing; no new limiter or external concurrency burst.",
+        "CacheBehavior": "Lazy service resolution and local maps are unchanged. BrowserSecretStorageService overrides provider operations rather than entering the new desktop channel path.",
+        "MechanismConfidence": "High: inspected browser overrides, BaseSecretStorageService.initialize, and AbstractStorageService.writeThrough.",
+        "MagnitudeUncertainty": "Embedder-provider latency is implementation specific but not changed by this PR.",
+        "Verdict": "No performance regression found: only local Promise plumbing changes on the fallback path, and the embedder boundary is unchanged and bypasses the changed implementation."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 11 changed files and all diff pages. Traced desktop write-through, public API serialization, encryption, main cached storage, announcements, delayed SQLite persistence, shared migration, shutdown, and browser/in-memory paths. No high-confidence actionable unintended performance regression or qualifying historical performance-regression fix was established. Static read-only review; no runtime measurements."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-14T04:43:58.101667733Z",
+    "CompletedAt": "2026-12-14T04:47:39.46235454Z",
+    "WallClockMilliseconds": 221360,
+    "ModelCalls": 10,
+    "InputTokens": 521231,
+    "OutputTokens": 9231,
+    "TotalTokens": 530462,
+    "ReasoningTokens": 3472,
+    "CacheReadTokens": 429123,
+    "CacheWriteTokens": 92078,
+    "APIDurationMilliseconds": 189342,
+    "ToolCalls": 60,
+    "NanoAIUnits": 36547730000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 429123,
+      "cache_write": 92078,
+      "input": 30,
+      "output": 9231
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

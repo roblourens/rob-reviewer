@@ -1,0 +1,175 @@
+{
+  "PullRequest": {
+    "Number": 353378,
+    "Title": "linux: show renderer crash recovery dialogs one at a time",
+    "Body": "Fixes #350212\r\n\r\nGTK sends input only to the newest modal dialog, even when the dialogs belong to different windows. If several renderers exit together, the other **Reopen** buttons can take focus but ignore clicks.\r\n\r\nOn Linux, finish handling each renderer-exit prompt before showing the next one. Keep each prompt attached to its original window and skip queued requests if the window closed or started another load, even before the new renderer finishes loading. This leaves ordinary dialogs, unresponsive-window prompts and other platforms unchanged.\r\n\r\n[Verification steps, results and before/after video](https://github.com/microsoft/vscode/issues/350212#issuecomment-7669591500)\r\n\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353378",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "5a0880be80b0c885ec4905e00fb105cb5d88cc5b",
+    "HeadRef": "fix/linux-recovery-dialogs-350212",
+    "HeadSHA": "9c5f41e4056c47f31b8418f9f33ef66b51e70999",
+    "CreatedAt": "2026-12-13T09:16:37Z",
+    "UpdatedAt": "2026-12-14T01:20:33Z",
+    "MergedAt": null,
+    "Labels": [
+      "linux",
+      "workbench-window",
+      "dialogs"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "concurrency-burst",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "boundary-fanout"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Recover one or several crashed renderer windows on Linux, choosing Close or Reopen/New Window.",
+        "CriticalPath": "Each recovery waits for the application-wide sequencer, its native dialog response, and destroyWindow completion. Reopening awaits path resolution and replacement-window setup, but CodeWindow.load issues loadURL without awaiting renderer readiness. The main event loop is not synchronously blocked by the sequencer.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/platform/dialogs/electron-main/dialogMainService.ts:162-178, showMessageBox",
+            "Operation": "Display an asynchronous Electron native message box attached to the original BrowserWindow.",
+            "Cardinality": "One dialog per queued request that still represents a live, unchanged failed window; globally at most one recovery callback runs on Linux.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same native dialog ran through an existing per-window queue; different windows could display their recovery dialogs concurrently. The diff introduces the global scheduling gate, not additional dialogs.",
+            "CriticalPathEffect": "The response gates its recovery and subsequent Linux recovery callbacks."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/windows/electron-main/windowsMainService.ts:892-1007, 1172-1257; src/vs/platform/workspaces/electron-main/workspacesManagementMainService.ts:107-130; src/vs/platform/windows/electron-main/folderLocationsMainService.ts:93-119",
+            "Operation": "Resolve the single reopened resource: stat a local path, optionally read a local workspace configuration, and optionally stat a remembered alternate folder location.",
+            "Cardinality": "At most one supplied workspace/folder per recovery, not one operation per workspace member. Ordinary local folders require one path stat; local workspace files additionally require one configuration read; remembered folder locations add one validation stat. Remote resource resolution itself only normalizes URI metadata here.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These same operations were awaited within each window's destroyWindow/reopen flow, without globally gating other failed windows.",
+            "CriticalPathEffect": "Existing awaited reopening I/O now also delays the next Linux recovery prompt because the sequencer covers the complete recovery callback."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/platform/windows/electron-main/windowImpl.ts:1251-1270, 1405; src/vs/platform/windows/electron-main/windowsMainService.ts:1676-1759, 1765-1814",
+            "Operation": "Create the replacement Electron window, associate its profile/backup, initiate renderer loading, focus it, and destroy the failed native window.",
+            "Cardinality": "At most one replacement-window creation and one failed-window destruction per surviving recovery request. Close creates no replacement. Renderer startup can overlap a subsequent recovery after loadURL has been issued.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same replacement/destruction sequence existed independently for each answered recovery dialog; only cross-window scheduling changes.",
+            "CriticalPathEffect": "Window setup is inside the serialized callback; full renderer loading and subsequent remote connections are not awaited before advancing the recovery queue."
+          }
+        ],
+        "ScalingInput": "N renderer-exit requests from the user's open windows, usually a small burst. Work remains O(N) with O(N) temporary queued callbacks; requests invalidated before execution perform no recovery boundaries.",
+        "EffectiveConcurrency": "Exactly one active Linux recovery callback, including user interaction and awaited cleanup/reopening. Sequencer advances on either fulfillment or rejection. Renderer initialization after loadURL can proceed independently.",
+        "CacheBehavior": "There is no new recovery-result cache or duplicate-request coalescer. Existing dialog queues remain keyed by native window. Local path/workspace validation still runs when reopening; existing backup/profile associations are reused where applicable. Normal startup does not enter the recovery queue.",
+        "MechanismConfidence": "High: traced the renderer-exit listener through runWindowRecovery, Sequencer.queue, dialog service, destroyWindow, and replacement loading.",
+        "MagnitudeUncertainty": "No timing measurements are available; storage and native-window setup latency varies by environment. Later prompts intentionally inherit earlier recovery latency.",
+        "Verdict": "No reportable regression: serialization of the complete Linux recovery transaction is the explicit behavior change, boundary counts do not increase, and it does not wait for full renderer readiness. No separate excessive-work or unintended critical-path mechanism was established."
+      },
+      {
+        "Scenario": "Choose Don't restore editors while recovering a Linux workspace window.",
+        "CriticalPath": "After answering the dialog, destroyWindow initializes the workspace storage, deletes the editor memento, and closes storage before destroying/reopening the window. Later Linux recovery callbacks wait for this transaction.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/windows/electron-main/windowImpl.ts:1217-1223; src/vs/platform/storage/electron-main/storageMain.ts:146-205, 238-287; src/vs/base/parts/storage/node/storage.ts:68-73",
+            "Operation": "Initialize the workspace SQLite store if necessary, remove the editor-state key, and close/flush the database.",
+            "Cardinality": "One workspace-storage lookup and one init/delete/close sequence per recovery with the checkbox selected and a workspace present. Warm init reuses initializePromise; a cold init reads the workspace's storage table once, not once per stored key.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The identical optional storage sequence was awaited per window without globally serializing other windows' recovery prompts.",
+            "CriticalPathEffect": "Already awaited before this window's recovery; now also precedes the next Linux recovery callback."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/storage/electron-main/storageMain.ts:443-489, 255-270",
+            "Operation": "Cold workspace-storage preparation checks/creates its storage directory and may write metadata; slow-close diagnostics can stat the database file.",
+            "Cardinality": "Only for the selected workspace and applicable cold-init or slow-close condition. Existing workspace storage is mapped by workspace ID and warmed when its window loads.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same conditional filesystem operations existed in optional editor-state cleanup; the diff only extends their dependency to later queued Linux recoveries.",
+            "CriticalPathEffect": "Required cold preparation and slow-close diagnostics remain within storage completion; asynchronous metadata creation is not awaited."
+          }
+        ],
+        "ScalingInput": "The subset of failed windows whose user selects the checkbox; cold initialization cost also depends on the selected workspace database's contents.",
+        "EffectiveConcurrency": "One Linux recovery transaction at a time; each transaction preserves init/delete/close ordering. No new database or filesystem fan-out.",
+        "CacheBehavior": "StorageMainService maps stores by workspace ID; BaseStorageMain caches initialization, and window loading normally warms the store. Closing evicts its map entry. No new cache or repeated full-table reads are introduced.",
+        "MechanismConfidence": "High: checked storage ownership, initialization reuse, warmup, close sequencing, and the unchanged optional call path.",
+        "MagnitudeUncertainty": "Database size and filesystem latency are environment-dependent; no measured slowdown was supplied or inferred.",
+        "Verdict": "No independent regression beyond the intentional complete-recovery serialization. The diff adds no storage operation, initialization repetition, or database-sized allocation."
+      },
+      {
+        "Scenario": "A queued Linux recovery's original window closes or starts loading another resource before its turn.",
+        "CriticalPath": "The queued callback checks loadStarted, window existence/destruction, and config identity before displaying any dialog. It disposes its load listener when dequeued; Event.once also removes the listener if loading occurs first.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "One closure, captured config reference, and one temporary load subscription per pending recovery request. Invalidated requests perform constant-time checks when reached.",
+        "EffectiveConcurrency": "Callbacks are globally serialized on Linux. Invalidated entries are skipped synchronously within their queue turn, without starting dialog, storage, filesystem, or renderer work.",
+        "CacheBehavior": "The captured config is an identity snapshot, not an accumulating cache. There is no retained history of completed recovery requests; the sequencer retains its current promise. Closed BaseWindow instances dereference their native window in dispose.",
+        "MechanismConfidence": "High: inspected Event.once usage, queue callback disposal and validity guards, native-window dereferencing, and the added lifecycle tests.",
+        "MagnitudeUncertainty": "Pending closures can remain until earlier user-driven recovery completes, but realistic retention is proportional to outstanding crash requests, not ordinary application lifetime or editor count.",
+        "Verdict": "No reportable retention or cleanup regression. Pending ownership lasts for the active recovery queue, listeners have defined disposal paths, and invalidation avoids expensive recovery boundaries."
+      },
+      {
+        "Scenario": "Renderer recovery on macOS/Windows, Linux unresponsive prompts, and normal application startup/use.",
+        "CriticalPath": "Non-Linux runWindowRecovery directly returns recover(). Unresponsive, extension-test and smoke-test branches bypass the new helper. Ordinary window startup does not enqueue recovery work.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/platform/windows/electron-main/windowImpl.ts:1117-1176, 1188-1203; src/vs/platform/windows/electron-main/windows.ts:170-172",
+            "Operation": "Existing native dialogs and destroy/reopen operations for non-Linux renderer exits and unchanged special error branches.",
+            "Cardinality": "Unchanged: one recovery flow per applicable event, with existing per-window dialog queues and no new global limiter outside Linux renderer-exit recovery.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same dialog, optional cleanup, and destroy/reopen boundaries ran with the same scheduling.",
+            "CriticalPathEffect": "No additional dependency or wait is introduced on these paths."
+          }
+        ],
+        "ScalingInput": "Normal startup count and error-event frequency are unchanged. Module initialization adds only a constant-size Linux Sequencer and its resolved promise.",
+        "EffectiveConcurrency": "Non-Linux recovery concurrency remains per-window. Linux unresponsive dialogs and ordinary dialogs retain their existing scheduling; they are not added to the recovery sequencer.",
+        "CacheBehavior": "Existing storage, profile, and per-window dialog queue reuse remains unchanged. No new eager cache population or expensive cache misses occur during ordinary startup.",
+        "MechanismConfidence": "High: reviewed the platform guard, all onWindowError branches, helper call site, and tests asserting platform-specific ordering.",
+        "MagnitudeUncertainty": "No material scaling uncertainty for the changed work: the pass-through and module-level allocation are directly visible and constant-size.",
+        "Verdict": "No performance regression established on unaffected workflows; the new synchronization does not expand into normal startup, ordinary dialogs, or unresponsive-window handling."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all three changed files and all diff pages against base 5a0880be80b0c885ec4905e00fb105cb5d88cc5b. Traced recovery scheduling, native dialogs, optional SQLite cleanup, filesystem validation, replacement-window creation/loading, and pending-request lifecycle. No high-confidence actionable performance regressions found. The removed overlapping-modal behavior is a correctness fix, not an established performance regression fix for learning provenance."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-14T04:47:43.600022215Z",
+    "CompletedAt": "2026-12-14T04:50:25.76420902Z",
+    "WallClockMilliseconds": 162164,
+    "ModelCalls": 12,
+    "InputTokens": 450537,
+    "OutputTokens": 6117,
+    "TotalTokens": 456654,
+    "ReasoningTokens": 1832,
+    "CacheReadTokens": 388938,
+    "CacheWriteTokens": 61563,
+    "APIDurationMilliseconds": 132018,
+    "ToolCalls": 48,
+    "NanoAIUnits": 25404330000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 388938,
+      "cache_write": 61563,
+      "input": 36,
+      "output": 6117
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
