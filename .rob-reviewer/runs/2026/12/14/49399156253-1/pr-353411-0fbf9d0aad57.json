@@ -1,0 +1,277 @@
+{
+  "PullRequest": {
+    "Number": 353411,
+    "Title": "linux: avoid blocking on the keyring when listing sign-in options",
+    "Body": "Fixes #195800\r\n\r\nOn Linux, Electron can block the main process on a keyring prompt even when VS Code only needs to list sign-in options. A fresh profile has nothing to decrypt, but checking for saved accounts still initialized encryption. Microsoft authentication also persisted a new client ID during that lookup.\r\n\r\n- Defer the encryption check for a missing secret or an empty key list until the storage backend is needed. Keep listening for changes from other windows.\r\n- Skip creating a Microsoft client during Linux session discovery when there are no cached clients, stored entries or native broker. If the storage provider cannot list keys, continue with normal client lookup.\r\n\r\nExisting encrypted reads and actual writes still use the normal storage path. This targets the fresh-profile picker hang, not failures after browser authorization.\r\n\r\n[Debian verification steps, results and comparison video](https://github.com/microsoft/vscode/issues/195800#issuecomment-7682551793)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353411",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "21c0903dad8b20a8617300fe95acf7177f085658",
+    "HeadRef": "fix/linux-sync-195800",
+    "HeadSHA": "0fbf9d0aad575716867db0e7ee8eaedcaa6ed35c",
+    "CreatedAt": "2026-12-13T23:26:25Z",
+    "UpdatedAt": "2026-12-14T01:28:18Z",
+    "MergedAt": null,
+    "Labels": [
+      "linux",
+      "settings-sync",
+      "authentication-microsoft",
+      "secret-storage",
+      "keychain"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/secrets/common/secrets.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 147,
+      "BasePath": "src/vs/platform/secrets/common/secrets.ts",
+      "BaseLine": 227,
+      "IntroducingPath": "src/vs/platform/secrets/common/secrets.ts",
+      "IntroducingCommit": "55fc1d298c36724e327ebe4e0222d1ad54cf8529",
+      "MechanismFamily": "eager-work",
+      "PerformanceCategory": "latency",
+      "Mechanism": "A discovery-only missing-secret read eagerly initialized encryption through a main-process IPC call before inspecting cached storage. Electron's synchronous availability check can wait for Linux keyring interaction, blocking the main process despite there being no ciphertext to decrypt. The lazy promise limited this to one initialization per service, but that one operation blocked provider activation and subsequent discovery.",
+      "Symptom": "Fresh-profile Linux authentication discovery can wait on a keyring prompt and block Electron's main process even though no saved accounts exist. This is supported by the traced synchronous native call and blocking await chain; no timing measurements were performed.",
+      "FixedBehavior": "On Linux with persistent storage enabled and encryption not yet initialized, missing-value reads use the existing storage cache and an empty secret-key enumeration returns without invoking encryption. A no-client, no-secret, no-broker Microsoft discovery also returns without creating and persisting an empty client. Actual existing encrypted reads and writes still initialize the shared lazy backend.",
+      "Evidence": "Before the diff, get() awaited resolvedStorageService before checking whether the requested value existed, and keys() also initialized storage before enumerating keys. initialize() at base line 227 calls isEncryptionAvailable(). The native implementation is registered as a main-process IPC service (workbench/services/encryption/electron-browser/encryptionService.ts:9), and EncryptionMainService.isEncryptionAvailable() directly executes synchronous Electron safeStorage.isEncryptionAvailable() (encryptionMainService.ts:65-69). Microsoft provider activation awaits PublicClientApplicationsSecretStorage.initialize/getOldValue and manager initialization before registering the provider (publicClientCache.ts:53-58, extension.ts:123-129), so even an empty-profile discovery request waited on this native check. Added secrets.ts:147-150 and :206-209 bypass it for absent values/empty keyspaces; authProvider.ts:213-224 also avoids immediately re-entering encryption via getOrCreate -\u003e _storePublicClientApplications -\u003e secrets.store on empty Linux discovery. Added tests assert zero availability checks before the first write and one after it.",
+      "Confidence": 0.97
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "repeated-work",
+      "boundary-fanout",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "serialization-allocation",
+      "missing-coalescing",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Fresh Linux profile: activate Microsoft authentication and populate the accounts/sign-in surfaces.",
+        "CriticalPath": "AuthenticationService waits for provider registration; extension activation awaits MsalAuthProvider.create and its secret-storage-backed manager/migration initialization before registering. Missing secrets now return before encryption initialization. An unscoped getSessions then uses only cached accounts.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostSecretState.ts:get -\u003e mainThreadSecretState.ts:$getPassword",
+            "Operation": "Read the manager's old/current client lists, account access, and optional migration key list through extension-host RPC.",
+            "Cardinality": "Four manager reads plus at most one empty legacy key-list read on first migration; unchanged count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same reads occurred, but the first also awaited encryption initialization even when its key was absent.",
+            "CriticalPathEffect": "Each read must finish before provider activation completes."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:initialize -\u003e src/vs/platform/encryption/electron-main/encryptionMainService.ts:isEncryptionAvailable",
+            "Operation": "Ask the main process to synchronously check Electron safeStorage availability.",
+            "Cardinality": "Previously one lazy initialization per window/service; now zero for the entirely empty lookup path.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The first missing-secret read forced this check before checking the cached value.",
+            "CriticalPathEffect": "Previously could block main-process progress and provider registration on Linux keyring interaction; avoided on this path after the diff."
+          }
+        ],
+        "ScalingInput": "Four initial secret-get RPCs for the manager with no migration data, plus the legacy key-list read when msalMigration has not run. No account-dependent fan-out on an empty profile.",
+        "EffectiveConcurrency": "The manager's initialization reads are awaited sequentially. MainThreadSecretState serializes operations per extension, BaseSecretStorageService per secret key; backend initialization is one shared lazy promise. Authentication operations serialize per provider.",
+        "CacheBehavior": "get() consults the existing Storage cache, a Map, without database access. Missing Linux reads leave encryption uninitialized rather than negative-caching values, so later external inserts remain observable. Once initialized, the backend promise is reused.",
+        "MechanismConfidence": "High: traced provider registration, sequential secret reads, cached Map lookup, lazy initialization, and native synchronous IPC implementation.",
+        "MagnitudeUncertainty": "Actual keyring prompt duration and affected Linux environments were not measured.",
+        "Verdict": "Performance improvement, not a regression. Recorded the concrete eager-encryption fix with base-line blame provenance."
+      },
+      {
+        "Scenario": "Linux scoped session discovery with no cached clients, including repeated empty lookups and nonempty/unsupported-key-enumeration fallbacks.",
+        "CriticalPath": "After provider activation, ordinary scoped getSessions now awaits one secrets.keys RPC. Empty extension storage plus no broker returns immediately; nonempty storage, a broker, or enumeration failure continues to the existing client lookup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "extensions/microsoft-authentication/src/node/authProvider.ts:217 -\u003e src/vs/workbench/api/browser/mainThreadSecretState.ts:doGetKeys",
+            "Operation": "Request this extension's secret keys; main thread enumerates cached global secret keys and parses their extension-qualified names.",
+            "Cardinality": "One RPC per eligible scoped request, returning extension-specific keys after local filtering; no per-key RPC or database read.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No keys RPC; the first lookup instead created a client, read its token cache, and persisted the client list. Later calls used that client.",
+            "CriticalPathEffect": "Adds a round trip before the fallback or empty return."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "extensions/microsoft-authentication/src/node/publicClientCache.ts:getOrCreate -\u003e _storePublicClientApplications",
+            "Operation": "Create the cached client and store its client ID through secret storage.",
+            "Cardinality": "Previously once per newly requested client ID; now zero when the new empty/no-broker guard returns, otherwise unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Empty discovery still initialized and persisted a client, requiring encryption before returning.",
+            "CriticalPathEffect": "Avoiding the write prevents encryption/keyring initialization during empty discovery."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/api/browser/mainThreadSecretState.ts:doGetKeys",
+            "Operation": "Parse global secret-key JSON envelopes and serialize this extension's returned key array.",
+            "Cardinality": "O(S) local parsing and O(extension key count) returned data for each eligible request; no encrypted secret values are returned.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Ordinary getSessions did not enumerate global key names.",
+            "CriticalPathEffect": "Runs synchronously within the awaited keys request."
+          }
+        ],
+        "ScalingInput": "One additional key-list RPC for each scoped request while getAll().length is zero, not one per stored key or account. Let T be application target-map entries and S total secret keys: local enumeration is O(T), parsing O(S); RPC returns only this extension's keys.",
+        "EffectiveConcurrency": "ExtHostAuthentication serializes calls per provider. MainThreadSecretState also serializes keys requests per extension; BaseSecretStorageService serializes keys under __keys__. Repeated calls are not coalesced, but do not produce an unbounded concurrent native burst.",
+        "CacheBehavior": "No negative-result cache: subsequent empty discoveries enumerate again. Storage's target map is cached and underlying values are memory-resident. Any cached client skips the new enumeration. On the first cold nonempty global secret-keyspace, the preflight can enumerate twice before the lazy backend is initialized; subsequent calls use the established backend.",
+        "MechanismConfidence": "High confidence in the new round trip, effective cardinality, and serialization; insufficient evidence of an actionable performance degradation from their bounded use here.",
+        "MagnitudeUncertainty": "Request frequency and unusually large secret-key counts are unknown. This is a sign-in/discovery path, not a frame/input loop; the extra cached enumeration alone does not establish a meaningful user-visible regression.",
+        "Verdict": "No high-confidence regression. Accounted for new enumeration overhead, its repeated-negative behavior, and fallbacks without misclassifying cached enumeration as per-key database or native calls."
+      },
+      {
+        "Scenario": "Existing encrypted secrets, first actual write, subsequent writes/deletes, and established Microsoft clients.",
+        "CriticalPath": "Existing-secret get(), actual set(), and delete() still await the shared backend. Persisted reads await decrypt IPC; writes await availability initialization if needed and encrypt IPC. Disk persistence is scheduled through Storage's pending-change flush rather than awaited per key. A cached Microsoft client bypasses the new keys guard.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:get/set/initialize -\u003e src/vs/platform/encryption/electron-main/encryptionMainService.ts",
+            "Operation": "Check native encryption availability and encrypt/decrypt persisted values.",
+            "Cardinality": "One shared availability check on initialization and one encrypt/decrypt call per actual persisted operation, as before.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same native operations; initialization could already have happened during an unrelated missing read.",
+            "CriticalPathEffect": "Remains required on existing reads and actual writes; the diff only removes it from empty discovery."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/base/parts/storage/common/storage.ts:set/delete/doFlush",
+            "Operation": "Accumulate pending storage mutations and flush through the existing database backend.",
+            "Cardinality": "Changes are coalesced by key and scheduled, not one synchronous database transaction per keys/get call.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same batching and flush behavior; empty client discovery could add an otherwise unnecessary client-list write.",
+            "CriticalPathEffect": "Storage updates the memory cache immediately and schedules persistence off the secret-operation completion path."
+          }
+        ],
+        "ScalingInput": "One availability check per backend initialization, one encryption/decryption operation per actual secret write/read, and batched database writes for pending changes. Existing account/token-request cardinality is unchanged.",
+        "EffectiveConcurrency": "Main-thread extension secret operations serialize per extension; base operations serialize per key and share one initialization promise. Existing client token operations retain their client sequencer. Storage coalesces pending inserts/deletes before flushing.",
+        "CacheBehavior": "The lazy promise caches initialization, including the selected persisted/in-memory backend. The preflight adds at most one cached-value lookup to the first existing Linux read. Forced in-memory and non-Linux paths skip the deferral. No new retained per-secret cache.",
+        "MechanismConfidence": "High: followed storage reads/writes through cached Storage and native encryption; inspected scheduled flush behavior.",
+        "MagnitudeUncertainty": "Ciphertext size and native backend latency vary, but neither operation count nor payload size is increased by the changed existing-data path.",
+        "Verdict": "No introduced regression. Initialization can happen later, but it remains on the necessary existing-read/write path and does not newly serialize additional operations."
+      },
+      {
+        "Scenario": "Cross-window secret changes after deferred reads, backend selection/reinitialization, and service disposal.",
+        "CriticalPath": "External storage updates refresh the existing Storage cache and emit a change. The new early subscription forwards secret notifications even before encryption initializes. A later actual encrypted read selects the backend normally.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadSecretState.ts:constructor onDidChangeSecret handler",
+            "Operation": "Forward extension-qualified secret changes to the extension host, whose existing listeners may reread their matching secret.",
+            "Cardinality": "One forwarded notification per secret event per subscribed host, with no listener multiplication from repeated empty reads.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Forwarding began only after backend initialization. Previously the first read initialized that backend, so comparable already-reading windows were also subscribed.",
+            "CriticalPathEffect": "Not part of the original empty-read completion; triggered by later writes/external changes."
+          }
+        ],
+        "ScalingInput": "Constant subscription count per service, not per missing key or lookup. One notification per relevant storage event per subscribed extension host; consumers' existing reads depend on matching secret keys.",
+        "EffectiveConcurrency": "Event delivery is synchronous until existing consumers schedule asynchronous work. listenForChanges installs one subscription set per observed storage-service identity; switching backends clears the old DisposableStore. Repeated missing reads do not add more listeners.",
+        "CacheBehavior": "External updates invalidate/update the authoritative existing storage cache. No negative cache prevents observing later secrets. The observed backend reference prevents repeated registration; its listeners are owned by the service's registered DisposableStore.",
+        "MechanismConfidence": "High: inspected identity guard, store clearing, registered disposal ownership, storage external-update handling, and key-filtered consumers.",
+        "MagnitudeUncertainty": "Cross-window event rate depends on use; no changed amplification factor or unbounded listener retention was found.",
+        "Verdict": "No performance regression from early observation or listener lifetime."
+      },
+      {
+        "Scenario": "Background workbench Microsoft sign-in probe, including native-broker accounts.",
+        "CriticalPath": "The workbench's special include-unapproved-accounts option branches before the newly added scoped-discovery guard. It uses a separate broker client or an existing approved client. The probe awaits account/token results, but sign-in surfaces observe its background result rather than awaiting it.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other",
+            "Location": "extensions/microsoft-authentication/src/node/authProvider.ts:getSessionsIncludingUnapprovedAccounts",
+            "Operation": "Use the existing native broker to list accounts and acquire silent tokens where available.",
+            "Cardinality": "One listing and at most five deduplicated account acquisitions, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same special branch, account cap, and acquisitions.",
+            "CriticalPathEffect": "On probe completion path, off the sign-in surface's blocking path; provider queue behavior is unchanged."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/contrib/chat/browser/chatSetup/chatSetupMicrosoftProbe.ts:probeMicrosoftSignIn",
+            "Operation": "Pass existing acquired tokens to GitHub authentication's link probe when Microsoft sessions exist.",
+            "Cardinality": "One GitHub provider probe after a nonempty Microsoft result, with at most five subject tokens; zero on the empty/no-broker profile.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same conditional provider call and token cardinality.",
+            "CriticalPathEffect": "Background probe completion only; not introduced by the new guard."
+          }
+        ],
+        "ScalingInput": "One broker account listing, at most five selected homeAccountIds after personal-account exclusion and tenant-profile deduplication, then the existing optional GitHub-link exchange.",
+        "EffectiveConcurrency": "Authentication operations remain serialized per provider. The special probe runs silent acquisitions concurrently for at most five deduplicated work/school accounts. This cap and concurrency are unchanged.",
+        "CacheBehavior": "Broker probe clients remain separate and unpersisted; non-broker mode uses only already cached approved clients. The diff improves preceding empty activation reads, not probe cache or token behavior.",
+        "MechanismConfidence": "High confidence that the changed guard is bypassed and the existing five-account cap/concurrency remain intact.",
+        "MagnitudeUncertainty": "Native broker internals and live network durations were not profiled; no changed call count or scheduling was identified.",
+        "Verdict": "No diff-introduced probe fan-out, persistence, or network regression."
+      },
+      {
+        "Scenario": "Browser/embedder secret providers, unsupported key enumeration, and non-Linux desktop behavior.",
+        "CriticalPath": "BrowserSecretStorageService delegates to an embedder provider where present or uses in-memory storage. Linux node-hosted Microsoft scoped discovery can invoke provider keys through the new RPC; unsupported enumeration is caught and falls back to the existing client path. Non-Linux auth discovery does not enter the guard.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "extensions/microsoft-authentication/src/node/authProvider.ts:217 -\u003e src/vs/workbench/services/secrets/browser/secretStorageService.ts:keys",
+            "Operation": "Enumerate extension keys through the provider when a Linux node extension host is used with a browser workbench.",
+            "Cardinality": "One request per eligible scoped discovery; no fan-out by key.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Went directly to client creation and its secret reads/write.",
+            "CriticalPathEffect": "Awaited before fallback/empty return."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/code/browser/workbench/workbench.ts:LocalStorageSecretStorageProvider.keys",
+            "Operation": "Await the shared loaded secret record and enumerate names; main thread filters names for the requesting extension.",
+            "Cardinality": "One cached record enumeration per keys request; initial localStorage/crypto load is shared, not repeated.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Client creation used get/store against the same loaded record rather than a keys preflight.",
+            "CriticalPathEffect": "Keys can await the same initial load that existing get/store operations already awaited."
+          }
+        ],
+        "ScalingInput": "At most one keys call per eligible zero-client request. Built-in LocalStorageSecretStorageProvider.keys awaits its already-created secretsPromise and enumerates its record.",
+        "EffectiveConcurrency": "Existing per-provider authentication and per-extension secret RPC sequencing still applies. Embedder keys implementation controls its own concurrency; the diff adds no per-key tasks.",
+        "CacheBehavior": "Built-in browser load/decryption uses the shared secretsPromise; keys does not initiate a separate load per key or request. Browser base storage forces in-memory mode, so Linux encryption deferral is disabled there.",
+        "MechanismConfidence": "High for built-in delegation, caching, Linux gating, and fallback; limited visibility into third-party provider internals.",
+        "MagnitudeUncertainty": "Arbitrary external embedder implementations may have different keys costs and are outside the inspected code; the built-in provider provides no evidence of new I/O amplification.",
+        "Verdict": "No high-confidence performance regression in inspected implementations; opaque external backend cost is not sufficient to report one."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all four changed files and all diff pages against base 21c0903dad8b20a8617300fe95acf7177f085658. Traced startup/discovery, cold and warm secret storage, actual writes, cross-window listeners, browser delegation, and background native-broker probing. No actionable high-confidence diff-introduced performance regression found. Recorded one concrete eager-encryption regression fix using base-line blame provenance. Static read-only review; native dependency internals and live durations were not measured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-14T21:38:33.597986056Z",
+    "CompletedAt": "2026-12-14T21:42:18.362384433Z",
+    "WallClockMilliseconds": 224764,
+    "ModelCalls": 13,
+    "InputTokens": 638892,
+    "OutputTokens": 8492,
+    "TotalTokens": 647384,
+    "ReasoningTokens": 2325,
+    "CacheReadTokens": 559580,
+    "CacheWriteTokens": 79273,
+    "APIDurationMilliseconds": 186414,
+    "ToolCalls": 60,
+    "NanoAIUnits": 33913850000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 559580,
+      "cache_write": 79273,
+      "input": 39,
+      "output": 8492
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

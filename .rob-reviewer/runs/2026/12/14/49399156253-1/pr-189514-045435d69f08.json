@@ -1,0 +1,223 @@
+{
+  "PullRequest": {
+    "Number": 189514,
+    "Title": "Honor `--disable-keytar` and fix event handling in the browser",
+    "Body": "We have always had a way to disable reading from the keyring and use an in-memory secrets storage: `--disable-keytar`.\n\nThis honors that flag in the new SecretStorage world... in a follow up PR we will migrate that flag to `--disable-secret-storage`.\n\nAdditionally, I found a bug where we weren't firing events that we successfully set/deleted secrets in the browser version of secretStorageService and this fixes that by firing those events.\n\nThis also reverts https://github.com/microsoft/vscode/pull/189489 so that `BaseSecretStorageService.type` reads correctly early on... plus there's more discussion to be had in https://github.com/microsoft/vscode/issues/189481\n\nOh, and tests :rocket:\n\nFixes https://github.com/microsoft/vscode/issues/188432\n\n\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n",
+    "URL": "https://github.com/microsoft/vscode/pull/189514",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "TylerLeonhardt",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "f78157b2b52d749cd0ccd86656fc0d5a02e5e969",
+    "HeadRef": "tyler/burning-catshark",
+    "HeadSHA": "045435d69f0801b36d43e21372b54f69c7ae089e",
+    "CreatedAt": "2023-08-02T23:03:02Z",
+    "UpdatedAt": "2023-09-17T23:21:16Z",
+    "MergedAt": "2023-08-03T01:20:43Z",
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "boundary-fanout",
+      "repeated-work",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Desktop startup and first use of native secret storage",
+        "CriticalPath": "BaseSecretStorageService now starts initialize() at construction, including idle construction of the delayed native singleton. Secret operations await the shared initialization promise; unrelated renderer work does not await it. Previously initialization began at the first get/set/delete. AccountsActivityActionViewItem already requests loginAccount during construction, so ordinary startup already reached initialization before this PR.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/encryption/electron-sandbox/encryptionService.ts:9; src/vs/platform/secrets/common/secrets.ts:129",
+            "Operation": "Invoke the main-process encryption service's isEncryptionAvailable().",
+            "Cardinality": "One call per native initialization when disableKeytar is false; zero when the flag is true. Concurrent first operations share the same promise.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same single call was deferred until the first secret operation.",
+            "CriticalPathEffect": "Started earlier by construction, awaited by secret operations, but not synchronously awaited by the constructor or unrelated workbench initialization."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/platform/encryption/electron-main/encryptionMainService.ts:63-64",
+            "Operation": "Main-process synchronous Electron safeStorage.isEncryptionAvailable() call.",
+            "Cardinality": "One per initialization request; no new per-key or per-extension multiplication.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same native operation ran for the lazy initialization request.",
+            "CriticalPathEffect": "Executes on the main-process event loop; repository evidence does not establish a slow native implementation or a newly blocked startup consumer."
+          }
+        ],
+        "ScalingInput": "One initialization per instantiated service/window, not per secret, extension, or listener; another initialization only on the explicit weaker-encryption action.",
+        "EffectiveConcurrency": "One shared initialization per service; independent windows can each issue a check. Native instantiation is delayed until use or idle time.",
+        "CacheBehavior": "resolvedStorageService remains a shared promise, including fallback and rejection; initialization is not retried per miss. Eager initialization changes timing, not cache cardinality.",
+        "MechanismConfidence": "High confidence in the earlier IPC placement and bounded count from initialize(), remote-service registration, and delayed-instantiation implementation. Insufficient evidence of a concrete performance degradation from the timing change.",
+        "MagnitudeUncertainty": "Native safeStorage duration is not available in this repository; no measured startup regression is supplied.",
+        "Verdict": "No reportable high-confidence regression: earlier bounded work is established, but not a realistic newly delayed critical path or expensive amplification."
+      },
+      {
+        "Scenario": "Desktop persisted secret reads, writes, deletes, and legacy-secret migration",
+        "CriticalPath": "Each operation awaits initialization. Reads use the storage cache and await decryption for existing values; writes await encryption and update storage synchronously. Missing extension secrets can enter unchanged credential migration before returning.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:get/set; src/vs/platform/encryption/electron-main/encryptionMainService.ts:encrypt/decrypt",
+            "Operation": "Encrypt/decrypt a secret in the main process, including JSON/Buffer conversion and Electron safeStorage.",
+            "Cardinality": "One decrypt per existing persisted read and one encrypt per persisted write; zero for delete and empty reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical calls and payload conversion on persisted operations.",
+            "CriticalPathEffect": "Awaited before read/write completion, unchanged from base."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/base/parts/storage/common/storage.ts:260-309,346-381; src/vs/platform/storage/common/storageIpc.ts:68-79",
+            "Operation": "Coalesce pending storage mutations and issue updateItems through application-storage IPC to the existing storage backend.",
+            "Cardinality": "Grouped flushes of pending keys; unchanged-value writes and absent-key deletes are suppressed by Storage. Reads use its existing map cache.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same cache, grouping, IPC, and backend path.",
+            "CriticalPathEffect": "Secret store/remove completes after cache mutation; asynchronous persistence remains off the secret-operation completion path."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadSecretState.ts:doGetPassword/getAndDeleteOldPassword/getOldPassword",
+            "Operation": "Read legacy credentials on a new-store miss, optionally decrypt, migrate into secret storage, and delete the old persisted entry.",
+            "Cardinality": "Legacy lookup per extension-secret miss; extra migration operations only when an old value exists. Successful migration makes later reads hit the new store.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same migration path and boundary count.",
+            "CriticalPathEffect": "Awaited by the missing-secret read."
+          }
+        ],
+        "ScalingInput": "One crypto request per successful nonempty read or write, proportional to that secret's bytes. Missing extension secrets can incur legacy credential operations; writes are grouped by the storage flush machinery rather than issuing a database update per store.",
+        "EffectiveConcurrency": "Base operations serialize per full secret key; MainThreadSecretState additionally serializes extension calls per extension ID. Different keys/extensions can proceed concurrently; main-process synchronous crypto execution remains unchanged.",
+        "CacheBehavior": "Application storage retains its existing read cache and flush coalescing. No decrypted-value cache is added or removed; legacy negative lookups remain uncached as before.",
+        "MechanismConfidence": "High: traced shared initialization, per-key queues, cached Storage reads, flush implementation, remote storage IPC, and migration callers.",
+        "MagnitudeUncertainty": "Secret sizes, number of extensions, and backend I/O duration vary, but the persisted-operation multiplicity is unchanged.",
+        "Verdict": "No introduced performance regression: persisted crypto, serialization, migration, and persistence scheduling are preserved."
+      },
+      {
+        "Scenario": "Desktop in-memory secrets with --disable-keytar or unavailable encryption, including weaker-encryption recovery",
+        "CriticalPath": "The flag now selects in-memory storage without the availability check, and get/set bypass crypto. Native set still queues the pre-existing once-only no-encryption notification before storing. On Linux the notification queries the provider and may await its dialog; the explicit weaker-encryption action awaits settings persistence before reinitializing.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/secrets/electron-sandbox/secretStorageService.ts:notifyOfNoEncryption",
+            "Operation": "Query getKeyStorageProvider(); optionally call setUsePlainTextEncryption() after user choice.",
+            "Cardinality": "Provider query once on the Linux notification path; configuration IPC only on the selected recovery action.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Existing fallback used the same notification and recovery path. Honoring disableKeytar makes that path reachable even when native encryption otherwise exists, while eliminating normal availability/crypto calls.",
+            "CriticalPathEffect": "Provider query and possibly a modal dialog precede queued native writes; the once wrapper shares this work across writes."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/services/secrets/electron-sandbox/secretStorageService.ts:78-80; src/vs/workbench/services/configuration/common/jsonEditingService.ts:write/doWriteConfiguration/resolveModelReference",
+            "Operation": "Resolve/edit/save argv configuration for the explicit weaker-encryption choice.",
+            "Cardinality": "One queued JSON edit per chosen recovery action, with existence/model resolution and save if changed.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same explicit recovery action and filesystem path.",
+            "CriticalPathEffect": "Awaited by the user-selected recovery action before reinitialization, not by normal in-memory get/delete operations."
+          }
+        ],
+        "ScalingInput": "Secrets occupy memory proportional to active stored values. One notification/provider query per service, not per write; one reinitialization per explicit recovery action.",
+        "EffectiveConcurrency": "Per-key native/base sequencing remains; notifyOfNoEncryptionOnce shares notification work globally within the service. JSON edits use the existing single queue.",
+        "CacheBehavior": "One in-memory store is held through the shared initialization promise; the added fallback guard avoids repeated in-memory construction on reinitialization. Existing data lifetime follows the service, and writes/deletes do not create a new store.",
+        "MechanismConfidence": "High for skipped encryption work, once-only notification, and explicit recovery boundaries. No evidence of scaling amplification or a newly significant common-case delay.",
+        "MagnitudeUncertainty": "Backend/flag combinations and dialog choices vary; the notification's potentially blocking behavior already exists and is not sufficient to establish a high-confidence performance regression here.",
+        "Verdict": "No reportable performance regression. Reduced crypto calls implement the flag/fallback behavior; this is not independently established as a fix for a historical performance regression."
+      },
+      {
+        "Scenario": "Browser workbench without an embedder secret-storage provider",
+        "CriticalPath": "web.main constructs BrowserSecretStorageService directly. Its base now initializes a small in-memory storage synchronously, with no encryption availability boundary. Operations await its already shared promise and use in-memory storage; account/settings-sync initialization awaits reads as before.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "One in-memory service per workbench, containing three initially empty scope stores. Memory grows with currently stored secrets, not operation history.",
+        "EffectiveConcurrency": "The existing per-key SequencerByKey serializes same-key operations and removes settled keys from its map; different keys are independent.",
+        "CacheBehavior": "Browser fallback stores values directly in its existing in-memory storage. No filesystem/network/database calls occur in the changed secret path; the former browser encryption implementation merely returned identity promises. Storage keys are removed on deletion.",
+        "MechanismConfidence": "High: browser construction, browser encryption implementation, InMemoryStorageService, Storage, and SequencerByKey were inspected. Allocations are fixed per workbench, with no new active recurring initialization timer.",
+        "MagnitudeUncertainty": "No allocation measurements, but the newly eager empty-store construction is bounded and not shown to be heavyweight.",
+        "Verdict": "No high-confidence performance regression: fixed-size eager allocation and eliminated identity-crypto awaits do not establish significant latency or retention."
+      },
+      {
+        "Scenario": "Browser embedder secret operations and extension change notifications",
+        "CriticalPath": "The new embedder sequencer waits for preceding operations on the same full key, then performs one provider operation. Successful set/delete fires a change event after provider completion. MainThreadSecretState forwards extension-key notifications through RPC; authentication listeners can reread their affected secrets asynchronously, without blocking the provider mutation on those reads.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/code/browser/workbench/workbench.ts:LocalStorageSecretStorageProvider.secrets/save",
+            "Operation": "Read/parse window.localStorage once on a cold provider and JSON-stringify/write the secret map on each mutation.",
+            "Cardinality": "One cold getItem/parse per provider instance; one setItem/stringify per mutation. Warm get operations read the cached map.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical map cache and whole-map serialization/write per provider mutation.",
+            "CriticalPathEffect": "Local-storage mutation remains synchronous inside each provider call; the new queue preserves same-key ordering but adds no extra provider calls."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadSecretState.ts:148-158; src/vs/workbench/api/common/extHostSecretState.ts:$onDidChangePassword",
+            "Operation": "Forward newly emitted browser secret-change events to extension hosts and deliver extension-filtered secret events.",
+            "Cardinality": "One RPC per relevant MainThreadSecretState subscription for a successful extension-key mutation; core non-JSON keys are ignored. Authentication handlers may issue bounded follow-up secret reads.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Embedder mutations emitted no change notification; extension consumers did not receive these required updates.",
+            "CriticalPathEffect": "Notification is initiated after provider success; emitter callbacks do not await downstream authentication rereads."
+          },
+          {
+            "Kind": "network",
+            "Location": "extensions/github-authentication/src/github.ts:checkForUpdates/readSessions; extensions/github-authentication/src/githubServer.ts:getUserInfo",
+            "Operation": "The newly delivered event can reach the existing GitHub session refresh; legacy sessions lacking account metadata may call the /user endpoint.",
+            "Cardinality": "Normal stored sessions contain account metadata and require no request. Legacy missing-account entries can make one request per entry during a refresh; the unchanged initial session load already uses the same path.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Initial authentication loading already performed legacy account resolution; embedder mutation events did not trigger refreshes.",
+            "CriticalPathEffect": "Runs in the asynchronous authentication refresh, not awaited by browser secret mutation completion; authentication callers can await the refreshed sessions promise."
+          }
+        ],
+        "ScalingInput": "One provider call per requested operation, with same-key requests serialized and different keys independent. One notification per completed mutation per MainThreadSecretState subscriber. LocalStorageSecretStorageProvider caches its secret map; each mutation serializes the whole map as before. GitHub listeners reread their provider's session list and Microsoft listeners reread the changed token rather than scanning every secret.",
+        "EffectiveConcurrency": "New serialization is per full key, not global. MainThreadSecretState already serializes requests per extension ID, limiting actual extra serialization for normal extension traffic. Distinct keys can run concurrently; notification consumers are asynchronous.",
+        "CacheBehavior": "Provider caching remains authoritative and unchanged. SequencerByKey retains only unsettled keys and deletes each settled tail, including after failure. Authentication listeners compare cached token/session state; no self-sustaining rewrite loop was established. External embedder implementations are not present.",
+        "MechanismConfidence": "High for exact queue scope, cleanup, local-provider cache behavior, notification fan-out, and conditional legacy network reachability. No concrete redundant workload or realistic significant regression was established beyond required event processing and ordering.",
+        "MagnitudeUncertainty": "External provider latency/implementation is unavailable; subscriber count and legacy session prevalence vary. The supplied local provider is synchronous/cached, and normal extension calls were already serialized upstream.",
+        "Verdict": "No reportable high-confidence regression. New notifications and sequencing implement required semantics; existing whole-map serialization is not introduced or amplified in provider-call count, and there is no proven excessive fan-out, retention, or repeated network work."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all four changed files and every diff page, including tests. Traced startup, native persistence/migration, disabled/unavailable encryption and recovery, browser fallback, and embedder sequencing/events. Considered eager initialization, boundary cardinality, per-key versus global concurrency, cache states, queue cleanup, retained stores, and notification follow-up work. No high-confidence actionable diff-introduced performance regression or independently proven historical performance-regression fix was found. Static review; external embedder implementations and native safeStorage timing are unavailable."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-14T21:42:26.123064064Z",
+    "CompletedAt": "2026-12-14T21:45:05.458036167Z",
+    "WallClockMilliseconds": 159334,
+    "ModelCalls": 13,
+    "InputTokens": 520064,
+    "OutputTokens": 7167,
+    "TotalTokens": 527231,
+    "ReasoningTokens": 1714,
+    "CacheReadTokens": 453960,
+    "CacheWriteTokens": 66065,
+    "APIDurationMilliseconds": 150216,
+    "ToolCalls": 58,
+    "NanoAIUnits": 28230650000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 453960,
+      "cache_write": 66065,
+      "input": 39,
+      "output": 7167
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
