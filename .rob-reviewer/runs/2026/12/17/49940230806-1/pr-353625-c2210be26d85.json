@@ -1,0 +1,293 @@
+{
+  "PullRequest": {
+    "Number": 353625,
+    "Title": "Drop unreachable loopback proxies of the local machine in remote extension hosts",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nFixes #283560\n\nSeeded by a VS Code Sweeper review: https://github.com/egamma/vscodesweeper-state/blob/state/records/microsoft/vscode/items/283560.md\n\nSweeper mode: plan-first\n\n## Change\n\nA remote extension host that uses the local proxy configuration (`--use-host-proxy` and `http.useLocalProxyConfiguration`) resolves proxies through the local window, i.e., the local machine's system proxy or PAC script. When that returns a loopback proxy such as `PROXY 127.0.0.1:7890`, the remote extension host connected to its *own* loopback, e.g., in WSL without mirrored networking or in a container, where nothing listens. Requests failed with \"Unable to reach the proxy\", and Copilot Chat never got ready.\n\n- New `dropUnreachableLoopbackProxies` (`src/vs/workbench/api/node/loopbackProxies.ts`) wraps that resolution: for each loopback entry (`localhost`, `127.0.0.1`, `::1`) it probes the port from the remote (TCP connect, 1s timeout, closed immediately; cached per proxy for 30s). Unreachable entries are dropped, so the request uses the next entry, or a direct connection when none is left; a warning in the extension host log names the proxy and the settings to change (once per proxy). Reachable loopback proxies, e.g., WSL with `networkingMode=mirrored`, and all other results are unchanged.\n- The direct fallback is returned as \"no result\", which `@vscode/proxy-agent` doesn't cache (a `DIRECT` result would stay cached until the network interfaces change), so a loopback proxy that becomes reachable later is used again. Known limitation: when a later proxy entry remains (e.g. `PROXY 127.0.0.1:7890; PROXY proxy.corp:8080`), `@vscode/proxy-agent` caches that fallback like any PAC result until the network interfaces change; recovering the preferred loopback proxy earlier would need cache expiry in `@vscode/proxy-agent`.\n- `connectProxyResolver` (`proxyResolver.ts`) installs the wrapper for remote extension hosts only. `http.proxy`, the proxy environment variables, `http.noProxy` and proxy authentication are unaffected.\n\nThe helper is a separate module because `proxyResolver.ts` imports `node:module`, which the Electron unit-test runner cannot load.\n\nThis falls back to a direct connection when no other entry remains (fail-open); see Decision 1 in the plan for why.\n\n## Validation\n\n- `scripts\\test.bat --run src/vs/workbench/api/test/node/loopbackProxies.test.ts`: against today's behavior (helper as a pass-through) the tests for dropping and for the warning failed; against the first PR revision the tests for the uncached direct fallback failed; now all 5 pass.\n- `pnpm run test-node --run src/vs/workbench/api/test/node/loopbackProxies.test.ts`: same results.\n- `pnpm run oxlint src/vs/workbench/api/node/loopbackProxies.ts src/vs/workbench/api/node/proxyResolver.ts src/vs/workbench/api/test/node/loopbackProxies.test.ts`: clean.\n- `pnpm run typecheck-client`: passed.\n- Manual check (WSL in NAT mode with a Windows system proxy on `127.0.0.1:\u003cport\u003e`): not run.\n\n\u003cdetails\u003e\u003csummary\u003ePlan\u003c/summary\u003e\n\n# Issue #283560 — \"Chat took too long to get ready\" - Remote setups (WSL, Dev Containers, Remote SSH)\r\n\r\nRecord: https://github.com/egamma/vscodesweeper-state/blob/state/records/microsoft/vscode/items/283560.md\r\nMode: plan-first\r\nApproved by chrmarti on 2026-12-15 (delegated approval in the request; decisions marked \"pending review\")\r\n\r\n## Behavior\r\n1. When a remote extension host resolves a proxy through the local machine (the remote was started with `--use-host-proxy` and `http.useLocalProxyConfiguration` is on), and the local machine's system/PAC resolution returns a loopback proxy (`localhost`, `127.0.0.1`, `::1`) that does not accept connections from the remote, that proxy entry is dropped: the request uses the next entry of the resolution, or a direct connection when no entry is left. Extension requests (e.g. Copilot Chat) no longer fail against a dead `127.0.0.1:\u003cport\u003e` proxy in WSL (NAT networking) or a container.\r\n   - The direct-connection fallback is not cached: once the loopback proxy accepts connections from the remote (e.g. it started after VS Code), later requests use it again (within the probe cache duration, 30s). A fallback to a later proxy entry of the resolution is cached by `@vscode/proxy-agent` until the network interfaces change (known limitation).\r\n2. A loopback proxy from the local machine that does accept connections from the remote (e.g. WSL with `networkingMode=mirrored`, or a proxy that also listens inside the remote) is kept unchanged.\r\n3. Non-loopback proxies and `DIRECT` entries of the local machine's resolution are passed through unchanged, in their original order.\r\n4. When a loopback proxy is dropped, the remote extension host log has a warning naming the proxy (`host:port`) and the recovery path: disable `http.useLocalProxyConfiguration` in the remote settings and configure `http.proxy` there if a proxy is required. The warning is logged once per proxy, not per request.\r\n5. Unchanged: local extension hosts; remote extension hosts that don't resolve through the local machine; proxies from `http.proxy` (local or remote setting) and from the `http_proxy`/`https_proxy` environment variables; `http.noProxy`; proxy authentication.\r\n\r\n## Approach\r\nConfirmed in current source: a remote extension host with `useHostProxy` passes `extHostWorkspace.resolveProxy` (a call to the local window, which resolves with the Electron session: system proxy / PAC) as `resolveProxy` to `@vscode/proxy-agent` (src/vs/workbench/api/node/proxyResolver.ts, `connectProxyResolver`). `@vscode/proxy-agent` caches that result per `scheme://host:port` and connects to its first entry verbatim (`getProxyURLFromResolverResult`), so `PROXY 127.0.0.1:7890` from the Windows host makes the WSL extension host connect to WSL's own loopback, where nothing listens: \"Unable to reach the proxy\", and Chat never gets ready.\r\n\r\nChange, in src/vs/workbench/api/node/ (updated during implementation: the helper lives in its own module because proxyResolver.ts imports `node:module`, which the Electron unit-test runner cannot load):\r\n- New src/vs/workbench/api/node/loopbackProxies.ts, exporting `dropUnreachableLoopbackProxies(resolveProxy, log)`: wraps the host resolution. It splits the PAC result into its `;`-separated entries; for each `PROXY`/`HTTP`/`HTTPS`/`SOCKS*` entry whose host is loopback (`isLoopbackHost` from src/vs/platform/remote/common/remoteHosts.ts), it probes the port with a TCP connect from the remote (1s timeout, socket closed immediately; the probe result is cached per proxy for 30s). Unreachable entries are dropped (warning logged once per proxy). If that leaves a direct connection (no entry, or `DIRECT` first), the wrapper returns no result: `@vscode/proxy-agent` connects directly but, unlike for a `DIRECT` result, doesn't cache it until the network interfaces change, so a loopback proxy that becomes reachable is used again (updated after the Copilot review: returning `DIRECT` would have been cached). When a later proxy entry remains (e.g. `PROXY 127.0.0.1:7890; PROXY proxy.corp:8080` → `PROXY proxy.corp:8080`), `@vscode/proxy-agent` caches that result like any PAC result until the network interfaces change; recovering the preferred loopback proxy earlier would need cache expiry in `@vscode/proxy-agent` (known limitation, raised in the second Copilot review). A result without dropped entries is returned unchanged.\r\n- src/vs/workbench/api/node/proxyResolver.ts: `connectProxyResolver` uses the wrapper only for remote extension hosts (`initData.remote.isRemote`). `@vscode/proxy-agent` only calls `resolveProxy` when host-proxy resolution is enabled (`isUseHostProxyEnabled`), and only after `http.proxy` and the proxy environment variables, so Behavior 5 follows from the placement.\r\n- The probe uses `new net.Socket().connect(...)`, which `@vscode/proxy-agent`'s `net.connect` patch doesn't delay.\r\n\r\nBoundary — untouched: `@vscode/proxy-agent` (separate repo), src/vs/platform/request/common/request.ts (setting scopes/defaults), nativeExtensionService.ts, the main-thread `$resolveProxy`, the agent host's proxy resolver (src/vs/platform/agentHost/node/agentHostProxyResolver.ts has the same shape for WSL/container clients; a possible follow-up, kept out to keep this one reviewable PR).\r\n\r\nAlternatives considered:\r\n- Rewrite the loopback host to a host-reachable address (WSL gateway IP, `host.docker.internal`): provider-specific, and local proxies commonly listen on loopback only, so the rewritten address usually isn't reachable either.\r\n- Drop all loopback proxies without probing: regresses WSL mirrored networking, the documented workaround.\r\n- Keep the proxy and only show a blocking diagnostic: Chat stays broken until the user finds and changes a setting, although a direct connection often works.\r\n- Fix in `@vscode/proxy-agent`: it doesn't know whether the resolution came from another machine; VS Code does.\r\n\r\n## Validation\r\n- New unit test file src/vs/workbench/api/test/node/loopbackProxies.test.ts (`dropUnreachableLoopbackProxies`), real loopback sockets: a listening server (reachable) and a port that was bound and released (unreachable):\r\n  - Behavior 1: `PROXY 127.0.0.1:\u003cclosed\u003e` → no result (direct); `PROXY 127.0.0.1:\u003cclosed\u003e; PROXY proxy.corp:8080` → `PROXY proxy.corp:8080`; `SOCKS5 [::1]:\u003cclosed\u003e; DIRECT` → no result (direct); `localhost` form as well. Re-check: the same resolver returns no result while the port is closed and `PROXY 127.0.0.1:\u003cport\u003e` once a server listens on it (probe cache duration 0 in the test).\r\n  - Behavior 2: `PROXY 127.0.0.1:\u003clistening\u003e` → unchanged.\r\n  - Behavior 3: `PROXY proxy.corp:8080; DIRECT`, `DIRECT`, `undefined` → unchanged.\r\n  - Behavior 4: a recording logger sees exactly one warning naming the proxy and `http.useLocalProxyConfiguration`, after two resolutions with the same unreachable proxy.\r\n  - Fails before the change (pass-through behavior, as today), passes after.\r\n  - Command: `scripts\\test.bat --run src/vs/workbench/api/test/node/loopbackProxies.test.ts` (and `pnpm run test-node --run src/vs/workbench/api/test/node/loopbackProxies.test.ts`)\r\n- Behavior 5: by construction (wrapper only installed for remote extension hosts; `@vscode/proxy-agent` calls `resolveProxy` only after settings/env and only with host-proxy resolution enabled) — reviewed in the diff, no separate test.\r\n- `pnpm run oxlint` on the changed files.\r\n- Manual (maintainer, optional): WSL in NAT mode with a Windows system proxy on `127.0.0.1:\u003cport\u003e`: Copilot Chat in the WSL window gets ready (if a direct connection works) and the Remote Extension Host log shows the warning; with `networkingMode=mirrored` the proxy is still used.\r\n\r\n## Decisions\r\n1. **When an inherited loopback proxy is unreachable remotely, should VS Code decline that inherited proxy automatically or preserve it and present an actionable blocking diagnostic?** Decline it automatically, but only after a reachability probe from the remote shows it is not reachable (reachable loopback proxies, e.g. mirrored WSL, stay), and log a warning naming the proxy and the setting to change. An unreachable proxy can't carry any request, so falling through to the next entry / direct is never worse than today. The Copilot review flagged this as fail-open (it can bypass a proxy that enforces filtering or auditing when the PAC result has no `DIRECT`); the maintainer kept fail-open over failing closed or adding a notification: without inheritance the remote connects directly anyway, and `http.useLocalProxyConfiguration` is not policy-controlled, so inheritance is not an enforcement mechanism. The direct fallback is re-checked rather than cached. *(maintainer: accepted recommendation, after the Copilot review's fail-open finding)*\r\n2. **Should the selected behavior be uniform across WSL, Dev Containers, and Remote SSH, or may remote providers define different handling based on whether host loopback forwarding is available?** Uniform: it applies whenever a remote extension host resolves proxies through the local machine, whatever the provider. The probe already detects whether loopback forwarding is available (mirrored WSL), so no provider-specific logic is needed; providers keep controlling inheritance itself through `--use-host-proxy`. *(agent: recommendation, delegated by maintainer — pending review)*\r\n3. **(added) Should an inherited `http.proxy` setting that points to a loopback address be handled too?** No: it's an explicit setting, and the existing recovery path (disable `http.useLocalProxyConfiguration` remotely, set `http.proxy` there) covers it; `@vscode/proxy-agent` reads it synchronously, so probing it would need a change there. This PR handles the system/PAC proxy the reporters hit. *(agent: recommendation, delegated by maintainer — pending review)*\r\n4. **(added) Where should the diagnostic go: a notification or the log?** The remote extension host log (warning, once per proxy). A notification would need new main-thread UI; when the direct fallback works there is nothing for the user to do. *(agent: recommendation, delegated by maintainer — pending review)*\r\n\r\n---\r\nTo implement: run `/sweeper-implement 283560` in the session that wrote this plan.\n\n\u003c/details\u003e\n\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353625",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "chrmarti",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "ce75e2ddce6c851367126639fd947a57c0e2f8e8",
+    "HeadRef": "chrmarti/fix-283560",
+    "HeadSHA": "c2210be26d85e04f1f52f509d71e86b1504f0eb0",
+    "CreatedAt": "2026-12-15T15:18:04Z",
+    "UpdatedAt": "2026-12-15T16:18:32Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-56BC14B76250",
+      "Focus": "performance-review",
+      "Path": "src/vs/workbench/api/node/loopbackProxies.ts",
+      "Side": "RIGHT",
+      "Line": 37,
+      "Severity": "medium",
+      "Confidence": 0.96,
+      "ConfidenceRationale": "The remote installation, unconditional entries.map/Promise.all, shared per-authority probe promises, and explicit 1000ms socket timeout are visible in the code. No timing measurements are claimed; the uncertain factor is how often an unused loopback endpoint silently drops connections rather than refusing them immediately.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "eager-work",
+      "PerformanceResource": "Unnecessary TCP connection probes and the time spent awaiting their completion.",
+      "PerformanceScaling": "For K distinct loopback authorities in the returned PAC lists, a cold probe window starts up to K concurrent probes, shared across URLs by authority for 30 seconds. Latency follows the slowest awaited probe, not the sum of K timeouts, and affects concurrent cache-miss callers sharing that probe. Warm probes avoid new connections until expiration; the outer proxy cache can avoid invoking the wrapper entirely.",
+      "PerformanceOutcome": "Additional critical-path latency before an otherwise successful network request can start.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "connectProxyResolver passed timedResolveProxy directly to proxy-agent. Once local host resolution completed, a healthy first PAC route could be used immediately without checking unused loopback fallbacks.",
+      "ChangedBehavior": "The resolver now waits for all loopback proxies in a PAC list before returning even when an earlier non-loopback proxy or DIRECT entry already supplies the route. An unused fallback therefore becomes a prerequisite for starting an otherwise healthy request.",
+      "CausalDiffEvidence": "proxyResolver.ts:51 replaces the direct timedResolveProxy callback with this wrapper for remote extension hosts. loopbackProxies.ts:37-40 now starts and awaits TCP reachability checks for every loopback entry, including entries after an already usable first route; previously the host's PAC result was returned without these connections or this wait.",
+      "Title": "Avoid awaiting loopback fallbacks after a usable PAC route",
+      "Impact": "Remote extensions using a healthy preferred route can have their initial HTTP/fetch/WebSocket requests delayed by an unused loopback fallback. If that fallback is firewall-dropped, resolution waits approximately the configured one-second timeout before allowing the healthy connection to start.",
+      "Evidence": "For a PAC result such as 'PROXY proxy.corp:8080; PROXY 127.0.0.1:7890', lines 37-40 probe the second entry despite leaving the first entry untouched. Promise.all prevents returning the working route until that probe completes. canConnect at lines 65-77 performs an actual TCP connect and waits for connect/error or its 1000ms timeout. The same issue occurs with DIRECT first or a reachable first loopback followed by a slower loopback fallback. The probe map coalesces identical authorities across concurrent lookups for 30 seconds, but all those callers still await the unnecessary pending probe.",
+      "Recommendation": "Short-circuit when the first selectable entry is DIRECT or a non-loopback proxy, and stop waiting on lower-priority entries once a reachable loopback route is established. Preserve unused suffix entries rather than probing the entire fallback list before returning a usable route."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "boundary-fanout",
+      "cache-lifecycle",
+      "missing-coalescing",
+      "concurrency-burst",
+      "unbounded-retention",
+      "cleanup-lifecycle",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Local extension hosts and remote host resolutions containing only non-loopback proxies or DIRECT",
+        "CriticalPath": "Local extension hosts retain the original callback. For remote host resolution, the existing host lookup must finish before the wrapper parses the PAC list and returns it unchanged. No TCP probe is issued for these results.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostWorkspace.ts:990; src/vs/workbench/api/browser/mainThreadWorkspace.ts:296; src/vs/platform/native/common/nativeHostService.ts:19",
+            "Operation": "Resolve the URL through the local window and native-host service.",
+            "Cardinality": "One extension-host RPC and one renderer-to-main IPC per invocation reaching host resolution; not one pair per PAC entry.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same RPC/IPC chain ran on host-resolution callback invocations.",
+            "CriticalPathEffect": "Existing awaited resolution before selecting a route."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/platform/native/electron-main/nativeHostMainService.ts:1444",
+            "Operation": "Obtain the local machine's system/PAC proxy result.",
+            "Cardinality": "One Electron session.resolveProxy/app.resolveProxy call per host-resolution invocation; Electron owns any underlying system/PAC caching and retrieval.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical native lookup with the same URL.",
+            "CriticalPathEffect": "Existing system/PAC lookup must finish before returning a route."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/proxyResolver.ts:144-155, 188-212, 233-239, 405-418",
+            "Operation": "Use the existing patched HTTP/fetch/WebSocket transports.",
+            "Cardinality": "Existing outbound requests and transport connections, subject to unchanged agent pooling.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same transports consumed the unchanged PAC result.",
+            "CriticalPathEffect": "Existing request transport after resolution."
+          }
+        ],
+        "ScalingInput": "Host-resolution invocations that reach the callback, normally after the external agent's destination-keyed cache; PAC entry count controls only parsing/filtering work.",
+        "EffectiveConcurrency": "The wrapper adds no host-lookup limiter or coalescing and no network concurrency in this case; its local entry promises resolve without I/O.",
+        "CacheBehavior": "The diff does not change results or caching for these inputs. The wrapper's maps remain empty when no loopback authority occurs. Explicit proxy/environment/no-proxy decisions remain owned by the unchanged proxy-agent integration and its existing configuration callbacks.",
+        "MechanismConfidence": "High: the local-host bypass and no-probe behavior for non-loopback entries are explicit in the diff.",
+        "MagnitudeUncertainty": "External proxy-agent source was unavailable in this repository snapshot, so its internal cache/coalescing and pooling implementations could not be independently inspected. No report relies on inferred extra transport calls here.",
+        "Verdict": "No actionable regression: only bounded PAC-list parsing is added to remote callback invocations."
+      },
+      {
+        "Scenario": "Remote extension requests using a reachable loopback proxy as the only proxy",
+        "CriticalPath": "The existing host resolution is followed by a TCP reachability probe before proxy-agent receives the route; the actual request then uses the existing transport.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/proxyResolver.ts:382-389; src/vs/workbench/api/common/extHostWorkspace.ts:990; src/vs/platform/native/electron-main/nativeHostMainService.ts:1444",
+            "Operation": "Resolve the proxy through the local machine.",
+            "Cardinality": "One remote RPC, one native IPC, and one Electron system/PAC lookup per callback invocation that reaches the wrapper.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical host lookup, followed immediately by returning its result.",
+            "CriticalPathEffect": "Existing awaited work preceding the new probe."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:21-28, 65-77",
+            "Operation": "Open a net.Socket to the loopback proxy, then immediately destroy it.",
+            "Cardinality": "One additional TCP connection per distinct loopback authority when no unexpired probe exists; zero new probe connections for warm entries.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No reachability connection; only the real proxy transport connected.",
+            "CriticalPathEffect": "The request must await connect/error or the configured 1000ms probe timeout."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/proxyResolver.ts:144-155, 405-418",
+            "Operation": "Send the extension's request through the selected proxy.",
+            "Cardinality": "Existing actual proxy connections subject to unchanged transport reuse; the probe is not reused as a request connection.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Used the same proxy without a preliminary probe.",
+            "CriticalPathEffect": "Actual request starts after the additional reachability gate."
+          }
+        ],
+        "ScalingInput": "K distinct textual loopback host:port authorities across callback invocations; concurrent URLs using the same authority share one promise.",
+        "EffectiveConcurrency": "At most one probe per authority within the default probe-cache window, with no global limit across distinct authorities. Completed and pending probes share the same map entry.",
+        "CacheBehavior": "A successful probe promise is reused for 30 seconds from probe creation. Expiration is checked lazily on later wrapper invocations, not by a periodic timer. The external agent can cache the unchanged positive PAC result and avoid further wrapper invocations entirely.",
+        "MechanismConfidence": "High for the added connection and per-authority coalescing. Socket destruction is explicit on connect, error, and timeout.",
+        "MagnitudeUncertainty": "Reachable-loopback connect duration and forwarding latency vary. The external positive-result cache's internals were unavailable; the helper explicitly preserves the original result.",
+        "Verdict": "The necessary reachability check is an intentional behavior cost, not independently reported. Healthy sockets are destroyed, and typical fixed proxy-authority cardinality does not establish a meaningful unbounded-retention regression."
+      },
+      {
+        "Scenario": "Remote unreachable leading loopback proxy with direct fallback and subsequent recovery",
+        "CriticalPath": "Host resolution and any cold reachability checks finish before returning undefined for direct transport. Later invocations repeat host resolution but reuse the probe until its 30-second expiration.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:32; src/vs/workbench/api/common/extHostWorkspace.ts:990; src/vs/workbench/api/browser/mainThreadWorkspace.ts:296; src/vs/platform/native/electron-main/nativeHostMainService.ts:1444",
+            "Operation": "Obtain the local host's proxy result again.",
+            "Cardinality": "One extension-host RPC, one native IPC, and one Electron proxy lookup per wrapper invocation, including warm negative-probe hits.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same lookup populated the external agent's positive proxy result; subsequent requests could reuse that result but then attempted the unreachable proxy. The diff's undefined fallback intentionally avoids positive-result caching.",
+            "CriticalPathEffect": "Still awaited before a direct request can start."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:21-28, 37-47, 65-77",
+            "Operation": "Determine whether the inherited loopback proxy accepts a connection.",
+            "Cardinality": "One probe per distinct authority per cold/expired probe window, shared across URLs.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Actual requests attempted the unreachable proxy directly, without a separate probe.",
+            "CriticalPathEffect": "Cold callers wait for failure or the 1000ms timeout; warm negative hits add no TCP wait."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:51-52; src/vs/workbench/api/node/proxyResolver.ts:144-155",
+            "Operation": "Return no proxy so the unchanged agent connects directly.",
+            "Cardinality": "Existing request transport now targets the destination directly rather than the unusable proxy; exact connection reuse remains external.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Requests attempted the inherited unreachable loopback proxy instead.",
+            "CriticalPathEffect": "Successful direct networking becomes possible after filtering."
+          }
+        ],
+        "ScalingInput": "R callback invocations and K distinct loopback authorities; host calls scale with R while probes scale with distinct cold/expired authorities, not requests.",
+        "EffectiveConcurrency": "Host lookups are not coalesced by this wrapper. Probes for different authorities run concurrently through Promise.all; same-authority requests join the stored promise. No periodic recovery polling is introduced.",
+        "CacheBehavior": "The helper documents undefined as an uncached direct fallback in proxy-agent. Negative probe promises are nevertheless shared for 30 seconds; warning messages are emitted once per authority. After expiration a later callback can re-probe and restore the proxy. The host-resolution call occurs before consulting the probe map.",
+        "MechanismConfidence": "High for the wrapper's unconditional host lookup, shared negative probes, and lazy recovery; the changed successful direct path is explicit.",
+        "MagnitudeUncertainty": "Request rate, remote RPC latency, and firewall behavior are deployment-dependent. Undefined-result cache behavior is documented in the helper and PR, but the dependency implementation was unavailable.",
+        "Verdict": "No separate finding: this intentionally enables a previously failing workflow and avoids permanently caching the direct fallback. Repeated host resolution was considered, but it does not independently establish a high-confidence regression in an otherwise working pre-diff scenario."
+      },
+      {
+        "Scenario": "Remote unreachable leading loopback proxy followed by a non-loopback proxy",
+        "CriticalPath": "Existing host lookup and cold loopback probes precede returning the retained non-loopback route. Subsequent requests may use the external agent's cached positive result.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/proxyResolver.ts:382-389; src/vs/workbench/api/browser/mainThreadWorkspace.ts:296; src/vs/platform/native/electron-main/nativeHostMainService.ts:1444",
+            "Operation": "Obtain the original PAC list.",
+            "Cardinality": "One remote RPC, native IPC, and Electron system/PAC lookup per host-resolution callback invocation, not per PAC entry.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical host lookup returned the list without filtering.",
+            "CriticalPathEffect": "Existing awaited lookup before filtering."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:37-52, 65-77",
+            "Operation": "Check and drop unreachable leading loopback entries.",
+            "Cardinality": "One TCP probe for each distinct cold/expired loopback authority; same-authority invocations share it.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The resolver returned the unreachable leading proxy without a reachability check.",
+            "CriticalPathEffect": "Required leading-proxy rejection precedes selection of the next route."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:51-52; src/vs/workbench/api/node/proxyResolver.ts:144-155",
+            "Operation": "Connect using the retained fallback proxy.",
+            "Cardinality": "Existing agent transport connections to the newly selected non-loopback proxy, subject to unchanged pooling.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The unchanged resolver exposed the original list beginning with the unusable loopback proxy.",
+            "CriticalPathEffect": "Actual request can proceed after leading loopbacks are dropped."
+          }
+        ],
+        "ScalingInput": "K distinct loopback authorities in resolutions reached on external-agent cache misses; probes are grouped by authority across destination URLs.",
+        "EffectiveConcurrency": "Distinct loopback probes run in parallel; identical authorities are coalesced. The timeout cost is governed by the slowest required probe, not the sum of all timeouts.",
+        "CacheBehavior": "Probe results share the same 30-second cache. The retained non-loopback PAC result is a positive result eligible for the existing external proxy cache. The probe TTL does not itself invalidate that external cache or schedule background work.",
+        "MechanismConfidence": "High for probe grouping, parallel waiting, and filtering. No claim of per-request repeated probes after an external positive-cache hit.",
+        "MagnitudeUncertainty": "The number of configured fallback proxies is usually small. Exact external positive-cache behavior is outside the available snapshot.",
+        "Verdict": "No distinct regression beyond the reported unnecessary-tail-probe case. Probing unreachable leading entries is required for the selected behavior; recovery limitations of the external positive cache are correctness/lifecycle context, not a separate performance finding."
+      },
+      {
+        "Scenario": "Remote request with an already usable PAC route followed by unused loopback fallbacks",
+        "CriticalPath": "A working first non-loopback proxy, DIRECT, or reachable loopback cannot be handed back to the agent until Promise.all finishes every suffix loopback probe. An unrelated suffix timeout therefore blocks the healthy request.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/proxyResolver.ts:382-389; src/vs/workbench/api/common/extHostWorkspace.ts:990; src/vs/platform/native/electron-main/nativeHostMainService.ts:1444",
+            "Operation": "Obtain the PAC list containing the already usable preferred route.",
+            "Cardinality": "One remote RPC, native IPC, and Electron system/PAC lookup per invocation reaching the callback.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Returned the obtained list immediately.",
+            "CriticalPathEffect": "Same lookup as before; the new unnecessary network gate is after it."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/loopbackProxies.ts:37-47, 65-77",
+            "Operation": "Probe lower-priority loopback entries even though an earlier route can already be used.",
+            "Cardinality": "Up to one additional TCP connection per distinct cold/expired suffix authority, shared across URLs for 30 seconds.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No suffix reachability probes were performed on the resolution path.",
+            "CriticalPathEffect": "Unused suffix endpoints are awaited before returning the usable route; a silently dropped connection incurs the configured 1000ms timeout."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/proxyResolver.ts:144-155, 188-212, 233-239, 405-418",
+            "Operation": "Send the real request through the already available preferred route.",
+            "Cardinality": "Same existing actual request/transport connection demand after routing, governed by unchanged pooling.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Could begin as soon as the existing host lookup completed.",
+            "CriticalPathEffect": "Otherwise healthy connection establishment is newly delayed by the unused fallback probe."
+          }
+        ],
+        "ScalingInput": "K distinct loopback authorities across reached PAC lists per cold probe window. Concurrent destination lookups share authority probes; all lookups containing a slow suffix await it.",
+        "EffectiveConcurrency": "All distinct suffix probes start concurrently without a global limiter; identical authorities are deduplicated by the synchronously populated promise map. Added latency follows the slowest probe, not K times the timeout.",
+        "CacheBehavior": "Warm authority entries avoid new TCP connections for 30 seconds, and external positive-result cache hits may bypass the wrapper. A suffix removal when DIRECT is first also changes the returned result to undefined under the documented external cache contract, but the finding does not depend on that additional cache effect.",
+        "MechanismConfidence": "High: the unconditional entries.map/Promise.all, remote installation, timeout, and cache grouping are all explicit in changed code. The regression does not require assumptions about external cache internals.",
+        "MagnitudeUncertainty": "Static analysis establishes the wait and its timeout, not prevalence or measured latency. Immediate connection refusals are cheap; firewall-dropped loopback fallbacks expose the larger delay.",
+        "Verdict": "Reported one medium-severity eager-work latency regression at loopbackProxies.ts:37."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all three changed files and all diff pages. Submitted one finding for awaiting unused loopback fallback probes before returning a healthy PAC route. Checked per-authority promise coalescing, lazy 30-second positive/negative probe caching, warning/cache retention, socket destruction, remote RPC/native IPC/Electron resolution, and HTTP/fetch/WebSocket integration. No changed subprocess, filesystem, or database operation was found. External proxy-agent implementation was unavailable; reported causality does not rely on its undocumented internals. No concrete removed performance-regression mechanism warranted blame-based fix reporting."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-17T00:32:41.570390552Z",
+    "CompletedAt": "2026-12-17T00:36:27.089049304Z",
+    "WallClockMilliseconds": 225518,
+    "ModelCalls": 11,
+    "InputTokens": 341658,
+    "OutputTokens": 8512,
+    "TotalTokens": 350170,
+    "ReasoningTokens": 3021,
+    "CacheReadTokens": 292745,
+    "CacheWriteTokens": 48880,
+    "APIDurationMilliseconds": 199929,
+    "ToolCalls": 37,
+    "NanoAIUnits": 23666050000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 292745,
+      "cache_write": 48880,
+      "input": 33,
+      "output": 8512
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

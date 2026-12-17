@@ -1,0 +1,242 @@
+{
+  "PullRequest": {
+    "Number": 353631,
+    "Title": "terminal: stop run_in_terminal sending Ctrl+C at idle prompts with rich shell integration",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nFixes #301679\n\nSeeded by a VS Code Sweeper review: https://github.com/egamma/vscodesweeper-state/blob/state/records/microsoft/vscode/items/301679.md\n\nSweeper mode: plan-first\n\n## Changes\n\nWith rich shell integration, `run_in_terminal`'s `RichExecuteStrategy` had two coupled problems that #343074 already fixed for the basic strategy:\n\n- **It dropped its own command's result at an idle prompt.** It always treated `executingCommandObject` as a stale, still-running command and filtered out finished events with its marker. That object exists from the command start (B) sequence on, including at an idle prompt, and the command typed at that prompt finishes with the same marker. So the strategy discarded its own finished event, lost the exit code and fell back to idle-prompt detection.\n- **It let `runCommand` send Ctrl+C (ETX) whenever the prompt input model had text.** At an idle prompt this produces a spurious finished event for that prompt, which can show up as exit code 130 (see also #271902, #332907). The filter above was what hid that event, so both have to change together.\n\nFix:\n\n- `RichExecuteStrategy` only filters the previous command's finished event while a command is actually executing (shared `isCommandExecuting` helper, now used by both basic and rich).\n- At an idle prompt with pending input, it clears the line with Ctrl+U where that works (same rule as basic/none) and waits briefly (up to 200 ms) for the prompt input model to show an empty line. It then calls `runCommand` with a new optional `skipInterrupt` parameter, so no Ctrl+C is sent.\n- If input remains (Ctrl+U only removes text before the cursor in bash, PowerShell on Windows has no Ctrl+U, or the prompt value is misdetected), it falls back to Ctrl+C as before, so the command is never appended to stale input. It sends that Ctrl+C itself and only then ignores the finished event of the prompt it ends, so a late Ctrl+U response cannot make `runCommand` skip an interrupt the filter relies on. It then waits (up to 500 ms) for the new prompt so the command is not echoed during the ^C.\n- In sync mode, the idle-on-prompt fallback (which watches raw shell integration sequences) only starts once the command line is sent (`onDidExecuteText`), so a prompt started before, e.g. by that Ctrl+C, is never taken for the command finishing.\n- If a previous command is still executing, behavior is unchanged: `runCommand` waits for the prompt and sends Ctrl+C to reclaim it, and that command's exit 130 is not attributed to the new command.\n- `ITerminalInstance.runCommand` keeps its default ETX behavior for all other callers (extension `executeCommand` API, run recent command, quick fixes).\n\n## Validation\n\nNew tests: a scenario test in `richExecuteStrategy.test.ts` (clean idle prompt, pending input in bash, the same with the cursor mid-line or a late Ctrl+U response, pending input in PowerShell on Windows, the same with slow command ID setup or a late Ctrl+C response, still-executing command) and a `runCommand` test in `terminalInstance.test.ts` (ETX by default, none with `skipInterrupt`).\n\n```\nscripts\\test.bat --run src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/richExecuteStrategy.test.ts --run src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/basicExecuteStrategy.test.ts --run src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/noneExecuteStrategy.test.ts --run src/vs/workbench/contrib/terminal/test/browser/terminalInstance.test.ts\n```\n\n- Before the fix (new tests on unchanged `main`): failed, 129 passing, 2 failing (both new tests: the clean idle prompt reported exit code `undefined` instead of `0`, every pending-input prompt got `\\x03` without trying Ctrl+U, and `runCommand` ignored `skipInterrupt`).\n- After the fix: passed, 131 passing, 0 failing (4 pending, pre-existing).\n- `node build/oxlint.ts \u003cchanged files\u003e`: passed.\n- `pnpm run typecheck-client`: passed.\n- Manual check from the brief (WSL/bash agent session with repeated long and chained commands): not run.\n\n\u003cdetails\u003e\u003csummary\u003ePlan\u003c/summary\u003e\n\n# Issue #301679 — Copilot agent terminal commands in VS Code Insiders + WSL intermittently terminate with exit codes 130 / 1\r\n\r\nRecord: https://github.com/egamma/vscodesweeper-state/blob/state/records/microsoft/vscode/items/301679.md\r\nMode: plan-first\r\nApproved by chrmarti on 2026-12-15 (delegated approval; decisions pending review)\r\n\r\n## Behavior\r\n\r\n1. When `run_in_terminal` runs a command in a terminal with rich shell integration whose prompt is idle (no command executing), the tool does not send ETX (Ctrl+C) to the terminal, unless pending input remains on the prompt after clearing it with Ctrl+U failed (see 2).\r\n2. When that idle prompt has pending input, the tool first clears it with Ctrl+U (kill line) in shells where Ctrl+U clears the line (bash, zsh, fish, PowerShell outside Windows) and waits briefly (up to 200 ms) for the prompt input model to show an empty line. If input remains (Ctrl+U only removes the text before the cursor in bash, PowerShell on Windows has no Ctrl+U binding, or the prompt value is misdetected), it falls back to ETX as before, so the command is never appended to stale input, and the finished event of the prompt that ETX ends is not reported as the command's result. If the invocation is cancelled while clearing, the command is not sent.\r\n3. A command sent at an idle prompt completes with its own command-finished event, so the result reports that command's output and actual exit code (for example `2` for a failing command, `0` for a successful one) instead of dropping the event and falling back to idle-prompt detection without an exit code.\r\n4. When a previous command is still executing at the time the tool runs a new command, the existing reclaim behavior is unchanged: `runCommand` waits for the prompt up to the shell integration timeout, sends ETX if the command is still running, and the interrupted command's finished event (exit 130) is not attributed to the new command, which reports its own exit code.\r\n5. Genuine command failures, user-initiated Ctrl+C, and terminal process exit notifications surface exactly as before. Callers of `ITerminalInstance.runCommand` other than the rich execute strategy (extension `executeCommand` API, run recent command, quick fixes, chat code block actions) keep their current ETX behavior.\r\n\r\n## Approach\r\n\r\nReproduced in current source (`main` at 3c38d688dba), by reading the code and with the failing tests below:\r\n\r\n- `CommandDetectionCapability.executingCommandObject` is defined from the command start (B) sequence on, including while the prompt is idle, and returns a command whose `marker` is the current `commandStartMarker`. The command typed at that prompt is later promoted with the same marker (`PartialTerminalCommand.promoteToFullCommand`).\r\n- `RichExecuteStrategy.execute` captures `executingCommandObject?.marker` unconditionally as the \"stale\" marker and filters `onCommandFinished` events with that marker. At an idle prompt this filters out the new command's own finished event. In sync mode the strategy then resolves through `trackIdleOnPrompt` with no finished command, so the exit code is lost and output comes from markers; in background mode it only resolves on exit/disposal/cancellation. #343074 fixed exactly this for `BasicExecuteStrategy` (only filter while a command is actually executing) but left the rich strategy unchanged.\r\n- `RichExecuteStrategy` runs commands through `TerminalInstance.runCommand`, which sends ETX whenever `promptInputModel.value` is non-empty. At an idle prompt this produces a spurious command-finished event (bash reports `633;D` with no code, zsh/p10k and other integrations can report 130; see #271902 and #332907) for the idle prompt's marker. Today the unconditional filter above hides that event, so the two problems must be fixed together: narrowing the filter alone would let the ETX's event resolve the tool prematurely.\r\n\r\nChanges:\r\n\r\n- `src/vs/workbench/contrib/terminal/browser/terminal.ts`, `src/vs/workbench/contrib/terminal/browser/terminalInstance.ts`: add an optional trailing `skipInterrupt` parameter to `ITerminalInstance.runCommand`. When true, `runCommand` never sends ETX before the command (it still waits for prompt input and pre-binds the command ID). Default behavior is unchanged for every other caller.\r\n- `src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/executeStrategy/strategyHelpers.ts`: move the \"is a command actually executing\" check (`executingCommandObject` defined and `promptInputModel.state === PromptInputState.Execute`) from `BasicExecuteStrategy` into a shared `isCommandExecuting(commandDetection)` helper, used by both strategies.\r\n- `src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/executeStrategy/richExecuteStrategy.ts`:\r\n  - Capture the stale marker only when a command is actually executing at entry (same rule as basic). The filter predicate reads the marker when an event fires, so it can be extended to the idle prompt's marker when ETX is sent there.\r\n  - When no command is executing and the prompt input model has pending input: if `canClearPromptInputWithCtrlU`, send Ctrl+U and wait up to 200 ms for the model's value to become empty (event-driven, not reset by unrelated output).   If input remains, send ETX from the strategy itself, wait (up to 500 ms) for the new prompt it starts (`onCommandStarted`) so the command is not echoed during the ^C, and treat the idle prompt's marker as stale; sending it here rather than through `runCommand` ties the filter to an interrupt actually sent, as `runCommand` re-checks the input later and a late Ctrl+U response could make it skip the ETX. Check cancellation before sending the command, and call `runCommand(..., skipInterrupt: true)`.\r\n    - In sync mode, start the idle-on-prompt tracker (`trackIdleOnPrompt`, which watches raw shell integration sequences) only once the command line is sent (`onDidExecuteText`), so no prompt that starts before, e.g. from a fallback ETX or `runCommand` reclaiming the prompt, is taken for the command finishing, however late the shell responds. The finished, cancellation, disposal and exit listeners are still subscribed at entry.\r\n  - When a command is executing: call `runCommand` as today (reclaim path unchanged).\r\n- `src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/executeStrategy/basicExecuteStrategy.ts`: use the shared helper (no behavior change).\r\n\r\nBoundary: no change to `runInTerminalTool.ts`, the none strategy, the `trackIdleOnPrompt` helper itself, shell integration scripts, command detection, or the terminal process exit notification. The terminal-core change is one optional parameter that defaults to the existing behavior.\r\n\r\nAlternatives considered:\r\n\r\n- Clear pending input with Ctrl+U in the rich strategy and rely on `runCommand` seeing an empty value: when Ctrl+U cannot clear the line, `runCommand` would still send ETX, now without the filter that hides its event. The chosen approach makes that fallback explicit and filters it.\r\n- Change `runCommand`'s default to never send ETX at an idle prompt: also changes the extension `executeCommand` API, run recent command and quick fixes, where clearing typed input is intended.\r\n- Reimplement `runCommand` in the strategy: needs private process-manager access to pre-bind the command ID.\r\n\r\n## Validation\r\n\r\n- Behavior 1, 2, 3, 4: new scenario test `only sends Ctrl+C for a still-executing command or input Ctrl+U cannot clear and reports the result of the command it ran` in `src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/richExecuteStrategy.test.ts`. A fake `runCommand` mimics the real contract: unless `skipInterrupt` is set or the prompt is empty, it sends ETX, which ends the current prompt with a stale exit-130 finished event for the current marker and moves the command to a new prompt marker; the command then finishes with its own exit code and output. Like bash, the fake Ctrl+U only removes the input before the cursor, and the fake ETX emits the raw `633;D;130`/`633;A` sequences and a command start for the new prompt. Scenarios: clean idle prompt, idle prompt with pending input in bash, the same with the cursor mid-line, the same with a Ctrl+U response that only arrives once `runCommand` runs (after the strategy stopped waiting), idle prompt with pending input in PowerShell on Windows, the same with a command ID setup in `runCommand` that outlasts the idle interval, the same with an ETX response that also only arrives once `runCommand` runs, still-executing command. One snapshot assertion over the sent text and the result's exit code and output. Before the fix: the clean prompt loses its exit code and output (`undefined`) and all pending-input prompts get ETX without Ctrl+U. After: no ETX at the clean prompt or when Ctrl+U clears the input, Ctrl+U then ETX when input remains after the cursor or the Ctrl+U response is late, ETX for PowerShell on Windows and the still-executing command, and the command's own exit code and output everywhere.\r\n- Behavior 4, 5 (`runCommand` default unchanged, `skipInterrupt` honored): new test `runCommand should clear pending prompt input with ETX unless told to skip the interrupt` in `src/vs/workbench/contrib/terminal/test/browser/terminalInstance.test.ts`, driving a real terminal instance's prompt input model with shell integration sequences.\r\n- Existing basic, none and rich strategy tests keep passing (shared helper; the three existing rich mocks that reach the idle-prompt check gain a `promptInputModel`, which every real command detection capability has).\r\n- Command: `scripts\\test.bat --run src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/richExecuteStrategy.test.ts --run src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/basicExecuteStrategy.test.ts --run src/vs/workbench/contrib/terminalContrib/chatAgentTools/test/browser/noneExecuteStrategy.test.ts --run src/vs/workbench/contrib/terminal/test/browser/terminalInstance.test.ts`\r\n- Manual (from the brief, not run by the agent): a WSL/bash agent session with repeated long and chained commands, checking that no `^C` appears at the prompt and exit codes match the commands.\r\n\r\n## Decisions\r\n\r\n1. **How should the rich strategy avoid ETX at an idle prompt?** Add an optional `skipInterrupt` parameter to `ITerminalInstance.runCommand` and pass it from the rich strategy whenever no command is executing; when input that Ctrl+U cannot clear remains, the strategy sends the ETX itself. Other callers keep today's behavior. *(agent: recommendation, delegated by maintainer — pending review)*\r\n2. **What happens to pending input at an idle rich prompt?** Clear it with Ctrl+U where Ctrl+U clears the line (the rule basic and none use, #343074), verify through the prompt input model that it is gone, and fall back to ETX (the previous behavior) when input remains, ignoring the finished event of the prompt that ETX ends. Unlike basic and none, rich has a prompt input model to verify against, and leaving input in place would append the command to it (raised in Copilot code review). *(agent: recommendation, delegated by maintainer — pending review)*\r\n3. **What happens when a previous command is still executing?** Keep the existing reclaim path (`runCommand` waits for the prompt, then ETX), with the stale-marker filter so the interrupted command's exit 130 is not attributed to the new command. Changing it (e.g. refusing or moving to a new terminal) is a larger product decision outside this fix. *(agent: recommendation, delegated by maintainer — pending review)*\r\n4. **Share or duplicate the \"command is executing\" check?** Move it into `strategyHelpers.ts` and use it from basic and rich, so the two strategies cannot drift again. *(agent: recommendation, delegated by maintainer — pending review)*\r\n5. **Scope of this PR versus the issue?** The issue is an intermittent cross-platform report without a deterministic repro; this PR fixes the confirmed rich-strategy defects (own finished event dropped at idle prompts, tool-generated Ctrl+C at idle prompts). It should reference the issue with `Fixes` only if the maintainer agrees the remaining reports are covered; otherwise switch to `Ref`. Default: `Fixes #301679`, maintainer to adjust before merge. *(agent: recommendation, delegated by maintainer — pending review)*\r\n\r\n---\r\nTo implement: run `/sweeper-implement 301679` in the session that wrote this plan.\n\n\u003c/details\u003e\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353631",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "chrmarti",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "ce75e2ddce6c851367126639fd947a57c0e2f8e8",
+    "HeadRef": "chrmarti/fix-301679",
+    "HeadSHA": "7fa126f37a69ac553ccdd60127f436d109854e85",
+    "CreatedAt": "2026-12-15T15:23:11Z",
+    "UpdatedAt": "2026-12-15T16:25:28Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/executeStrategy/richExecuteStrategy.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 138,
+      "BasePath": "src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/executeStrategy/richExecuteStrategy.ts",
+      "BaseLine": 121,
+      "IntroducingPath": "src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/executeStrategy/richExecuteStrategy.ts",
+      "IntroducingCommit": "4d75b7af0178ab23ba7d33040284d914188acf76",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "latency",
+      "Mechanism": "An unconditional stale-marker filter discarded the requested command's own completion event at an idle rich-shell prompt, forcing each foreground invocation to wait for the data-idle fallback interval after completion (1000 ms by default) and retaining execution listeners/monitoring until that fallback.",
+      "Symptom": "Statically established additional foreground tool latency of the configured idle interval after each normal clean-prompt command; the delay is repeated across sequential agent commands. This is derived from the scheduler and call path, not a measured benchmark.",
+      "FixedBehavior": "At an idle prompt the command's own onCommandFinished event now completes foreground execution directly instead of requiring an additional idle-poll interval after each command. A prior genuinely executing command is still filtered. This removes a repeated per-command completion delay, which otherwise accumulates across sequential agent commands.",
+      "Evidence": "The deleted base line 121 captured executingCommandObject?.marker even at an idle prompt and the following filter discarded finished events with that marker. CommandDetectionCapability.executingCommandObject (lines 47-53) already exists at the idle prompt; UnixPtyHeuristics.handleCommandStart (555-570) sets commandStartMarker before execution, and PartialTerminalCommand.promoteToFullCommand (334-347) preserves that same marker in the finished command. Consequently, normal foreground commands entered at a clean idle prompt could not win the onCommandFinished race and instead waited for trackIdleOnPrompt's scheduler (executeStrategy.ts lines 220-223 and 301-309), default 1000 ms after prompt/output idle. ActiveTerminalExecution.start awaits strategy.execute and runInTerminalTool.ts:2185 awaits that execution on the foreground critical path. Added lines 138-140 capture/filter the stale marker only for a genuinely executing previous command. The new clean-prompt scenario at richExecuteStrategy.test.ts:247,354-360 corroborates delivery of the command's own completion. Blame for the old capture line identifies the introducing commit.",
+      "Confidence": 0.97
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "boundary-fanout",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "missing-coalescing",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Foreground run_in_terminal at a clean idle rich-shell prompt, including repeated commands in a reused terminal",
+        "CriticalPath": "ActiveTerminalExecution.start awaits RichExecuteStrategy.execute; the foreground tool races that execution against cancellation/background/input-needed/timeouts. Execution awaits xterm readiness, existing command-ID setup, sends the command, and now accepts its own finished event instead of waiting for the idle-prompt interval. Sync idle tracking starts on onDidExecuteText and remains only a fallback.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "terminalInstance.ts:1058-1063 -\u003e TerminalProcessManager.setNextCommandId -\u003e TerminalService.setNextCommandId -\u003e localTerminalBackend.ts:198 or remoteTerminalBackend.ts:276",
+            "Operation": "Pre-bind the command line and command ID in the pty backend.",
+            "Cardinality": "At most one backend request per invocation when a command ID and live process/backend are available.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same command-ID request, arguments, and await.",
+            "CriticalPathEffect": "Awaited before sending the command; unchanged."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "terminalInstance.ts:1420-1440 -\u003e terminalProcessManager.ts:739-746 -\u003e LocalPty.input/RemotePty.input",
+            "Operation": "Send the requested command to the existing shell/pty.",
+            "Cardinality": "One input call for a clean-prompt command, before and after the diff.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "One command input call, with the same line-ending/bracketed-paste processing.",
+            "CriticalPathEffect": "Command execution cannot begin until input reaches the shell. ProcessManager.write waits for pty readiness but does not await the shell response."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "runInTerminalTool.ts:2731-2762 -\u003e toolTerminalCreator.ts:60-75",
+            "Operation": "Create the terminal shell on a cold invocation; reuse the existing shell on warm foreground invocations.",
+            "Cardinality": "One terminal creation per cold invocation; zero for warm session-terminal reuse.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical creation and reuse policy.",
+            "CriticalPathEffect": "Existing process readiness and shell-integration detection precede strategy execution."
+          }
+        ],
+        "ScalingInput": "One execution per requested command; the old completion delay accumulated across N sequential agent commands. Output extraction scales with command output/terminal scrollback, as before.",
+        "EffectiveConcurrency": "Within one execution, command-ID setup precedes command input; lifecycle/completion/alternate-buffer candidates race. No new batch, parallel creation, global limiter, or per-terminal mutex is added. Independent invocations can overlap as before.",
+        "CacheBehavior": "Foreground terminal reuse is keyed by chat session and excludes disposed/exited/background terminals. On a cold terminal, existing ToolTerminalCreator startup waits remain; warm reuse avoids creation. The diff adds no cache or negative-cache behavior.",
+        "MechanismConfidence": "High: traced marker identity through command detection/promotion and the caller's awaited execution. The changed stale-marker predicate removes a real repeated completion delay; recorded separately as a regression fix.",
+        "MagnitudeUncertainty": "No runtime profile. Default idle interval is 1000 ms, configurable from 50 to 10000 ms; exact prompt timing and output size vary.",
+        "Verdict": "No introduced regression. This path fixes the unnecessary completion fallback and leaves boundary-call cardinality unchanged."
+      },
+      {
+        "Scenario": "Rich-shell idle prompt with pending input in a Ctrl+U-capable shell, including mid-line cursor and slow shell responses",
+        "CriticalPath": "Before command-ID setup and command input, send Ctrl+U and await an empty-input event for at most 200 ms. If text remains, send Ctrl+C and await the next command-start event for at most 500 ms. Check cancellation, then runCommand with its internal interrupt disabled.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "richExecuteStrategy.ts:194-208 -\u003e TerminalInstance.sendText -\u003e TerminalProcessManager.write -\u003e LocalPty.input/RemotePty.input",
+            "Operation": "Clear the current prompt using Ctrl+U, with one optional Ctrl+C fallback.",
+            "Cardinality": "Successful clear: one control input plus one command input, versus one Ctrl+C plus one command input previously. Failed/slow clear: two control inputs plus one command input, versus two total inputs previously.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "runCommand sent Ctrl+C for nonempty input and waited a fixed 100 ms; it did not attempt Ctrl+U or verify prompt readiness.",
+            "CriticalPathEffect": "Adds event-driven readiness waits bounded at 200 ms plus 500 ms before command issuance; replaces the old Ctrl+C plus fixed 100 ms delay."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "terminalInstance.ts:1058-1063",
+            "Operation": "Pre-bind command metadata in the pty backend after clearing the prompt.",
+            "Cardinality": "At most one request per invocation, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same request happened before the internal Ctrl+C.",
+            "CriticalPathEffect": "Still awaited before command input; now follows explicit prompt clearing."
+          }
+        ],
+        "ScalingInput": "One preparation sequence per invocation with nonempty pending input, independent of input length or number of terminal output events. At most two control input calls, not per character or output event.",
+        "EffectiveConcurrency": "Control operations and waits are sequential per execution. Event listeners are installed before sending controls; unrelated output does not reset the timeouts. No retries or new concurrency burst.",
+        "CacheBehavior": "Preparation uses the current prompt model directly; there is no positive/negative result cache and no cross-command retained preparation state. Warm terminal reuse does not skip checking pending input.",
+        "MechanismConfidence": "High: the extra fallback call and bounded waits are explicit. They implement the documented safety/ordering requirement rather than unbounded polling or redundant collection work.",
+        "MagnitudeUncertainty": "Remote response latency and frequency of pending input are not measured; a slow or unsupported clearing response can consume the full timeout budget.",
+        "Verdict": "No reportable regression. The one additional call on failed Ctrl+U and bounded readiness waits are intentional prompt-clearing safeguards; no evidence establishes avoidable scaling or a behavior-preserving narrower fix."
+      },
+      {
+        "Scenario": "Rich-shell idle prompt with pending input in Windows PowerShell, where Ctrl+U is unavailable",
+        "CriticalPath": "Skip Ctrl+U, send Ctrl+C explicitly, await a new prompt up to 500 ms, then perform existing command-ID setup and command input. The ended prompt's marker is filtered and sync idle tracking is armed only once the command is sent.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "richExecuteStrategy.ts:201-208 -\u003e TerminalInstance.sendText; terminalInstance.ts:1058-1077",
+            "Operation": "Interrupt the idle prompt, bind command metadata if supplied, and send the command.",
+            "Cardinality": "Two input calls and at most one metadata request per invocation, identical to the previous effective count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same Ctrl+C was issued inside runCommand after metadata setup, followed by a fixed 100 ms pause and command input.",
+            "CriticalPathEffect": "Readiness wait replaces the old fixed 100 ms delay, bounded at 500 ms; metadata is now set after the explicit interrupt."
+          }
+        ],
+        "ScalingInput": "One interrupt per affected invocation, regardless of pending-input length; one command and at most one metadata request.",
+        "EffectiveConcurrency": "Sequential interrupt/readiness/metadata/command stages. Shell response is event-driven; the timeout is not restarted by output. Independent terminal executions remain independent.",
+        "CacheBehavior": "Shell capability is derived synchronously from terminal OS/type/executable; no new cache or retention. Reused terminals are re-evaluated for pending input each invocation.",
+        "MechanismConfidence": "High: verified canClearPromptInputWithCtrlU and both terminal input implementations, including remote fire-and-forget transport behavior.",
+        "MagnitudeUncertainty": "Prompt re-render time is shell/profile/remote dependent; no measured latency. The bound can exceed the old delay, but also prevents sending while Ctrl+C is being evaluated.",
+        "Verdict": "No actionable performance regression: boundary count is unchanged and the bounded ordering wait preserves required prompt readiness."
+      },
+      {
+        "Scenario": "Reclaiming a rich terminal whose previous command is still executing",
+        "CriticalPath": "Capture the executing command's marker, subscribe to completion/lifecycle events, and call runCommand without skipping interruption. runCommand still waits for prompt input until the existing shell-integration timeout, binds metadata, sends Ctrl+C if needed, waits 100 ms, and sends the requested command.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "terminalInstance.ts:1030-1077 -\u003e TerminalProcessManager.setNextCommandId/write",
+            "Operation": "Existing optional metadata request, interrupt input, and requested command input.",
+            "Cardinality": "At most one metadata request, one interrupt input, and one command input per execution, before and after the change.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same operations, cardinality, and runCommand scheduling.",
+            "CriticalPathEffect": "The existing prompt-readiness timeout and 100 ms post-interrupt pause remain on the execution-start path."
+          }
+        ],
+        "ScalingInput": "One previously executing command and one new command per invocation; no loop over command history or terminal collection.",
+        "EffectiveConcurrency": "Existing wait/metadata/interrupt/command sequence remains serial. Prior-command finish is filtered while requested-command completion and lifecycle events race. Delayed idle tracking does not add a new remote request.",
+        "CacheBehavior": "Uses the current command/prompt state; no added cache. Existing terminal reuse, readiness state, and shell-integration timeout are unchanged.",
+        "MechanismConfidence": "High: shared isCommandExecuting has the exact former basic-strategy predicate; rich passes skipInterrupt=false on this branch.",
+        "MagnitudeUncertainty": "Existing timeout duration and command responsiveness vary. No new expensive mechanism identified.",
+        "Verdict": "No introduced regression; the old reclaim behavior and costs are preserved."
+      },
+      {
+        "Scenario": "Cancellation, terminal disposal/exit, and persistent/background rich executions",
+        "CriticalPath": "Completion/cancellation/disposal/exit listeners are subscribed before xterm readiness. New prompt-clearing waits are bounded; cancellation is checked before command issuance. Background output monitoring runs independently of the strategy result, whereas foreground execution awaits completion. Per-execution finally removes and disposes its store.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "richExecuteStrategy.ts:194-208 and terminalInstance.ts:1058-1077",
+            "Operation": "Already-issued prompt controls, then optional metadata and command input if not cancelled.",
+            "Cardinality": "At most two preparation inputs; cancellation observed at the new check prevents the later command. Normal background input counts match the corresponding prompt scenarios above.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No explicit preparation controls; runCommand performed its existing interrupt and command sends. Lifecycle race and store ownership already existed.",
+            "CriticalPathEffect": "Cancellation during preparation can wait out the bounded preparation timeouts; no unbounded retry or synchronous UI blocking was added."
+          }
+        ],
+        "ScalingInput": "A constant number of listeners/timers per active execution; up to two temporary preparation listeners. Retention scales with active executions rather than completed command history.",
+        "EffectiveConcurrency": "Promise races share a per-execution DisposableStore; strategy disposal cleans all execution stores. OutputMonitor uses bounded exponential-backoff polling and local terminal output snapshots; the tool passes no isActive callback that would add process polling boundaries.",
+        "CacheBehavior": "No new retained map, payload cache, or negative-cache state. Start markers/listeners are owned by the execution store. Background terminal creation policy remains unchanged.",
+        "MechanismConfidence": "High: checked Event.toPromise disposal, raceTimeout timer cleanup, DisposableStore.delete disposal semantics, and OutputMonitor construction/polling.",
+        "MagnitudeUncertainty": "No heap or cancellation-latency measurement. Disposal while xterm/process readiness is pending is substantially pre-existing and not treated as a new finding.",
+        "Verdict": "No high-confidence introduced retention or cleanup regression. Temporary listeners are execution-owned, preparation is bounded, and normal completed stores are disposed."
+      },
+      {
+        "Scenario": "Basic shell-integration strategy and non-agent TerminalInstance.runCommand callers",
+        "CriticalPath": "Basic strategy retains its existing idle waits and sendText path; only its command-executing predicate moved into a helper. Other runCommand callers omit the new trailing option, so their readiness/metadata/interrupt/send behavior is unchanged.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "basicExecuteStrategy.ts:201-230; terminalInstance.ts:1021-1077",
+            "Operation": "Existing conditional control inputs, command inputs, and optional runCommand metadata requests.",
+            "Cardinality": "Exactly the prior per-invocation counts for each unchanged branch.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same predicate was a private method; omitted skipInterrupt preserves the old interrupt condition.",
+            "CriticalPathEffect": "Existing waits and boundary placements are unchanged."
+          }
+        ],
+        "ScalingInput": "Constant helper evaluation per execution/check; existing command/output work scales as before. No new collection traversal.",
+        "EffectiveConcurrency": "No changes to basic-strategy races, event frequency, or caller scheduling; default skipInterrupt is falsy.",
+        "CacheBehavior": "No cache added or invalidation changed. The helper uses current capability state on every call.",
+        "MechanismConfidence": "High: compared the extracted predicate and the default runCommand condition directly against the diff.",
+        "MagnitudeUncertainty": "No meaningful changed performance magnitude; no runtime profiling performed.",
+        "Verdict": "No introduced performance regression; behavior and expensive work are preserved."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all seven changed files and every diff page, including caller, terminal transport, prompt-model, output-monitor, and disposal traces. No new high-confidence actionable performance findings. Recorded one concrete regression fix with base-line blame provenance: avoid discarding the requested command's completion at an idle rich-shell prompt, eliminating repeated idle-fallback completion latency. Static review only."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-17T00:36:32.940139195Z",
+    "CompletedAt": "2026-12-17T00:39:54.717617436Z",
+    "WallClockMilliseconds": 201777,
+    "ModelCalls": 15,
+    "InputTokens": 932844,
+    "OutputTokens": 8430,
+    "TotalTokens": 941274,
+    "ReasoningTokens": 2164,
+    "CacheReadTokens": 844162,
+    "CacheWriteTokens": 88637,
+    "APIDurationMilliseconds": 174377,
+    "ToolCalls": 61,
+    "NanoAIUnits": 39039870000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 844162,
+      "cache_write": 88637,
+      "input": 45,
+      "output": 8430
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
