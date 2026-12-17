@@ -1,0 +1,182 @@
+{
+  "PullRequest": {
+    "Number": 353774,
+    "Title": "agentHost: stop adding an MCP log listener for every opened session",
+    "Body": "**Before:** In a long-running Agents window, every local Copilot session you opened added one log listener per MCP server, and none of them were ever removed. Over a working day the renderer log filled with repeated \"potential listener LEAK\" errors, and every MCP server log record from the agent host was checked by all of those listeners.\n\n**After:** Only an MCP server whose log is being streamed (its Output channel is open, or its log level is Debug or Trace) listens for log records. Opening sessions no longer adds listeners. Server state lines and failures are still kept in each server's Output channel, and opening a server's log works as before.\n\nMeasured locally in a Code OSS Agents window after opening 12 local sessions: 11 log listeners before the change, 0 after. Opening one server's log adds 1 listener, and setting its log level to Off removes it.\n\n\u003cdetails\u003e\n\u003csummary\u003eDetails\u003c/summary\u003e\n\n- **Root cause:** `AgentHostMcpServerLogRegistry` keeps an entry per (session, MCP server) so failures stay visible in Output even if the server recovers. `record()` registered an `onDidReceiveOtlpLogs` listener in the entry's connection store, which lives as long as the entry. The listener returned early until the entry subscribed to its log channel, so it only did work while subscribed. #352677 made the Agents window track every opened local Copilot session, so the number of these listeners grew with the number of opened sessions.\n- **Fix:** `_updateSubscription()` now registers the listener in the same store as the channel subscription, so it is created when the entry subscribes and disposed when it unsubscribes (level change, reveal state, disconnect, connection change, or entry disposal). The connection store now only holds the `connectionAvailable` autorun. Routing compares against the channel captured for that subscription.\n- **Related:** #351614 releases diagnostics for discarded and replaced drafts. It doesn't cover this case, where sessions stay in the list, so the two changes complement each other.\n- **Test:** the existing lazy-subscription test now also asserts that nothing listens before the log is revealed. It fails without this change.\n\n**Validation**\n\n- `./scripts/test.sh --run src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostCustomizationService.test.ts --run src/vs/workbench/contrib/sessions/test/browser/agentHostCustomizationService.test.ts`: passed (117 tests). With the source change reverted, the new assertion fails.\n- `pnpm run typecheck-client`: passed.\n- `pnpm run oxlint` on both changed files: passed.\n- Manual, in a Code OSS Agents window with a debugger attached to the renderer: opened 12 local sessions on builds with and without the change and counted the listeners on the connection's log event (11 before, 0 after). With the change, revealing a server's log subscribed one channel with one listener; a record sent on that channel reached the server's Output log, and one sent on another channel was ignored. Setting the level to Off and back to Info removed and restored the listener.\n\n\u003c/details\u003e\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353774",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "benibenj",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "dcaeb1065f915b4e96eab321ebea0164c039f615",
+    "HeadRef": "agents/log-analysis-error-fix-prioritization-d0bd3d5e",
+    "HeadSHA": "fbf394a5fa9482a5a8ba0fce47f033d787a3a00d",
+    "CreatedAt": "2026-12-16T09:03:16Z",
+    "UpdatedAt": "2026-12-16T09:09:32Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 1545,
+      "BasePath": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts",
+      "BaseLine": 1504,
+      "IntroducingPath": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts",
+      "IntroducingCommit": "23159ab76436752e23b3539aee35e580cae261ea",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "cpu",
+      "Mechanism": "Each retained session/server entry eagerly registered a connection-wide OTLP listener for its entire connection lifetime, including unrevealed Info-level entries without a channel subscription. Every incoming notification synchronously invoked all these dormant callbacks, so renderer dispatch CPU and listener allocation scaled with accumulated tracked entries rather than active log consumers.",
+      "Symptom": "Opening additional tracked sessions increased renderer listener count and synchronous callback work for every received OTLP notification even when those sessions' diagnostics were never opened. This is established statically by unconditional listener creation and Emitter fan-out; no timing measurements are claimed.",
+      "FixedBehavior": "Only entries with an active diagnostics subscription register an OTLP listener. The subscription store removes it on unsubscribe, disconnect, replacement, failure, or disposal; unchanged-channel updates reuse the existing listener. With E retained connected entries, A active entries, and L incoming notifications, registry callback delivery falls from O(L*E) to O(L*A), with no listeners from this registry when A is zero.",
+      "Evidence": "The deleted record() block registered connection.onDidReceiveOtlpLogs for every connected entry, before checking whether diagnostics were revealed/subscribed; its early return suppressed processing but not event delivery. _trackMcpDiagnostics (lines 510-524) records every server in each tracked session, and the Agents-window provider callback (contrib/sessions/browser/agentHostCustomizationService.ts:213-219) tracks session customization updates. AgentHostProtocolClient:4029-4030 fires each incoming OTLP notification through Emitter, whose event.ts:1398-1403 delivery loop visits every listener. The added listener at line 1545 is instead owned by entry.subscription, below the existing activation/channel-reuse checks. The changed test explicitly asserts no log-event listeners before reveal. Blame identifies the old listener registration's introducing commit.",
+      "Confidence": 0.99
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "eager-work",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "cache-lifecycle",
+      "boundary-fanout",
+      "concurrency-burst",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Open or revisit multiple Agents-window sessions while MCP diagnostics remain unrevealed at Info level.",
+        "CriticalPath": "Provider customization updates synchronously call _trackMcpDiagnostics and record each server's state. Logger creation and state-change logging remain on this existing path, but no diagnostics subscription is required before session use. The diff removes dormant log-event registration from this path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/log/common/logIpc.ts: Logger constructor/doLog, reached from AgentHostMcpServerLogRegistry.record",
+            "Operation": "Create/register the hidden Output logger and send changed server-state messages to the logger service.",
+            "Cardinality": "At most one logger creation per new entry, plus registration; subsequent snapshots reuse it. State logging occurs only when lastSignature changes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same logger creation, registration and state-change logging occurred for the same entries before the diff; no boundary count increases.",
+            "CriticalPathEffect": "Logger construction initiates IPC asynchronously; state bookkeeping remains synchronous, as before."
+          }
+        ],
+        "ScalingInput": "E distinct retained (session resource, raw server ID) entries across opened/tracked sessions. Repeated recording reuses each entry and suppresses unchanged state messages. At Info with no reveal, active log-entry count A is zero.",
+        "EffectiveConcurrency": "Entry creation and recording run synchronously in renderer callbacks. Existing logger IPC is asynchronous. Connection-availability autoruns remain one per connected entry; the diff does not introduce additional autoruns or remote subscriptions.",
+        "CacheBehavior": "_entries reuses loggers and ownership stores by stable channel ID; _bySession governs removal; lastSignature suppresses repeated state messages. These lifetimes and keys are unchanged. Cold entries previously added one OTLP listener each; warm entries reused it. Both cold and warm unrevealed entries now have no OTLP listener. No negative cache is added.",
+        "MechanismConfidence": "High: provider update callbacks reach _trackMcpDiagnostics, its loop reaches record, and the deleted unconditional listener now exists only below the active-subscription guards.",
+        "MagnitudeUncertainty": "The number of retained sessions/servers and incoming OTLP traffic varies. No runtime timings were collected; listener ownership and callback cardinality are directly established by code.",
+        "Verdict": "No introduced regression. This removes entry-lifetime dormant listeners while preserving existing logger/state retention. The concrete reduction in repeated event delivery was recorded as a regression fix with blame provenance."
+      },
+      {
+        "Scenario": "Reveal an MCP Output log, enable Debug/Trace diagnostics, and route incoming records, including duplicate entries sharing a diagnostics channel.",
+        "CriticalPath": "show marks the entry revealed and synchronously activates its listener/subscription before awaiting the existing beforeShow callback and Output reveal. It does not await subscribe confirmation before showing Output. Incoming notifications synchronously route matching records and forward accepted messages to the logger.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/agentHost/browser/agentHostProtocolClient.ts:2443-2444 subscribeStateless and 4029-4030 OTLP dispatch; src/vs/platform/agentHost/node/protocolServerHandler.ts:5892-5928",
+            "Operation": "Send the existing protocol subscribe request and receive serialized otlp/exportLogs batches over the local or remote agent-host transport.",
+            "Cardinality": "One subscribe request for the first active reference to each connection/channel key, not one per duplicate entry. Notifications arrive per produced record batch.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same U channel subscriptions and record batches existed before the diff. Only renderer listener lifetime changes; no new transport operation or serialization is introduced.",
+            "CriticalPathEffect": "Subscription confirmation is needed for streaming but not awaited by Output reveal. Notification delivery and routing execute synchronously in the renderer."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotMcpServerLogs.ts: refresh, subscribe, _read",
+            "Operation": "Invoke SDK diagnostics.configure and long-poll diagnostics.read; filter session-wide results for the requested server.",
+            "Cardinality": "One sequential read loop per subscribed host diagnostics channel, each requesting at most 500 entries with waitMs 30000. Configuration changes are serialized and skipped when the SDK session/level matches.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same readers, session-wide reads, page bounds and per-session configuration sequencer were activated by the same channel subscriptions before the diff.",
+            "CriticalPathEffect": "Reads gate arrival of new diagnostics, not opening a session or showing its Output channel."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts:1549-1554; src/vs/platform/log/common/logIpc.ts: Logger.log/doLog",
+            "Operation": "Format accepted OTLP records and forward them to the existing Output logger.",
+            "Cardinality": "One logger message per accepted record per matching active entry, with initial messages potentially buffered until logger creation completes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Active entries already performed identical filtering, formatting and forwarding. Unsubscribed entries previously returned early but still incurred event delivery; those callbacks are now absent.",
+            "CriticalPathEffect": "Record formatting/filtering is synchronous; logger IPC forwarding is asynchronous."
+          }
+        ],
+        "ScalingInput": "A subscribed entries, U distinct shared channel keys (U \u003c= A), L incoming OTLP batches, and accepted records per matching batch. Registry event fan-out is now A callbacks per batch rather than E retained connected entries; active routing and formatting multiplicity are unchanged.",
+        "EffectiveConcurrency": "U distinct active (connection, resolved channel URI) keys can issue subscribe requests without a global limiter, unchanged. A active entries have A routing listeners, even if some share a channel. Each host channel starts its existing reader with one outstanding SDK diagnostics.read at a time; diagnostic configuration is sequenced per SDK session. The diff adds no readers, requests or parallelism.",
+        "CacheBehavior": "_acquireChannel shares a pending/successful subscription promise by connection and canonical channel URI and refcounts consumers. An unchanged entry.channel avoids listener reconstruction on repeated snapshots. Levels resolving to different URIs replace subscriptions as before. SDK configuration caches session/level and unsupported sessions; reader cursors advance independently per subscribed channel. All these caches are unchanged.",
+        "MechanismConfidence": "High: activation guards, entry.channel reuse, refcounted _acquireChannel, protocol subscribe implementation, host forwarding and SDK reader/configuration ownership were inspected.",
+        "MagnitudeUncertainty": "Traffic volume, record sizes, active-channel count and SDK response time are workload-dependent. No measured latency claim is needed because boundary counts and active processing remain unchanged.",
+        "Verdict": "No reportable regression. Listener registration moves into the existing subscription store without increasing grouped subscription count, active record processing, serialization, or concurrency."
+      },
+      {
+        "Scenario": "Change diagnostics level, disconnect/reconnect, replace connections or templates, fail a subscribe request, and dispose servers/sessions.",
+        "CriticalPath": "Level and availability changes synchronously update subscription ownership. Clearing a subscription now also removes its event listener. Reconnection or a new resolved channel reacquires the existing shared channel; session/server removal disposes the entry store. None of these paths adds an awaited operation to session interaction.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts: _acquireChannel; src/vs/platform/agentHost/browser/agentHostProtocolClient.ts:2450-2459",
+            "Operation": "Release and recreate existing agent-host diagnostics subscriptions on level, connection or lifetime transitions.",
+            "Cardinality": "One unsubscribe notification when a shared connection/channel refcount reaches zero; one subsequent subscribe per distinct reacquired key. Duplicate consumers do not multiply transport calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same refcount decrements, unsubscribe notifications and subscribe requests occurred. Previously a connection-lifetime listener survived ordinary unsubscribe; now subscription disposal removes it.",
+            "CriticalPathEffect": "Unsubscription is best effort and not awaited; subscribe confirmation gates resumed logs only. Counts and scheduling are unchanged."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts: record disposal registration, subscription.subscribed.catch, retainForSession and _disposeSessionKey; src/vs/platform/log/common/logIpc.ts: deregisterLogger",
+            "Operation": "Deregister Output loggers during teardown and forward existing subscription-failure warnings.",
+            "Cardinality": "Logger deregistration once per disposed entry, plus any existing subscription-failure warning per affected entry.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same entries were deregistered and the same warnings logged. The diff only aligns OTLP listener cleanup with subscription cleanup.",
+            "CriticalPathEffect": "Dispatches existing logger-service IPC without adding a blocking wait."
+          }
+        ],
+        "ScalingInput": "A affected active entries and U distinct affected connection/channel keys. Off/disconnect removes A listeners and releases U channels on their last reference; reconnect may recreate A listeners and U subscriptions. Inactive retained entries no longer own event listeners.",
+        "EffectiveConcurrency": "Per-entry updates are synchronous. Distinct reacquired channel keys can subscribe concurrently, as before; duplicate entries share the same in-flight promise. Last-reference unsubscription is synchronous dispatch of an asynchronous protocol notification. SDK configuration remains serialized per session and readers are cancellation-owned.",
+        "CacheBehavior": "Subscriptions are removed on last reference, so reconnect/channel changes are cold acquisitions. Failed shared promises clear all still-current consumer stores; there is no negative cache, and a later update can retry, unchanged. Failure now removes listeners as well. Settled snapshots prune removed servers; transient loading snapshots preserve entries, unchanged.",
+        "MechanismConfidence": "High: connection replacement clears subscription before replacing the connection; subscription disposal owns the new event handle; shared promises and refcounts preserve existing request grouping; tests cover levels, reconnect and teardown.",
+        "MagnitudeUncertainty": "Reconnect frequency and failed-subscription prevalence are unknown. Static ownership proves listener removal and unchanged boundary cardinality independently of those frequencies.",
+        "Verdict": "No introduced cleanup, retry or concurrency regression found. The new ownership removes previously dormant listeners sooner, including on failure, while preserving existing boundary behavior."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across the complete two-file inventory and every diff page, including subscription grouping, listener delivery, call sites, SDK polling/configuration, logging boundaries and lifecycle behavior. No high-confidence diff-introduced performance regressions found. Recorded one concrete repeated-work regression fix, attributed by base-line blame to 23159ab76436752e23b3539aee35e580cae261ea. Review is static; no runtime performance measurements were independently collected."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "/responses",
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-17T13:18:35.790031334Z",
+    "CompletedAt": "2026-12-17T13:21:51.617526187Z",
+    "WallClockMilliseconds": 195827,
+    "ModelCalls": 10,
+    "InputTokens": 295108,
+    "OutputTokens": 5959,
+    "TotalTokens": 301067,
+    "ReasoningTokens": 1584,
+    "CacheReadTokens": 245290,
+    "CacheWriteTokens": 49788,
+    "APIDurationMilliseconds": 157419,
+    "ToolCalls": 36,
+    "NanoAIUnits": 20864900000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 245290,
+      "cache_write": 49788,
+      "input": 30,
+      "output": 5959
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
