@@ -1,0 +1,253 @@
+{
+  "PullRequest": {
+    "Number": 353706,
+    "Title": "remote: authorize desktop resource requests",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\r\n* Read our Pull Request guidelines:\r\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\r\n* Associate an issue with the Pull Request.\r\n* Ensure that the code is up-to-date with the `main` branch.\r\n* Include a description of the proposed changes and how to test them.\r\n--\u003e\r\n\n\nRestrict desktop remote-resource requests to endpoints registered by resolved remote connections. The main process checks the endpoint path and connection token before fetching, rejects redirects, and revokes registrations when their owning window reloads or closes. Managed remote resources are unchanged.\n\n### Validation\n\n- `pnpm run build-fast --client-only` — passed; output up to date.\n- `.\\scripts\\test.bat --run src\\vs\\platform\\protocol\\test\\electron-main\\protocolMainService.test.ts --run src\\vs\\platform\\remote\\test\\electron-browser\\remoteAuthorityResolverService.test.ts` — 15 passed, including remote image loading, endpoint authorization, redirect rejection, and registration cleanup.\n- `pnpm run typecheck-client`, `pnpm run typecheck-test-unit`, and `pnpm run valid-layers-check` — passed.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353706",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "aeschli",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "e2f9cd9bf6eefa6d4562de0e71cfd02e60a5b1e5",
+    "HeadRef": "aeschli/agents/fix-vscode-remote-resource-vulnerability",
+    "HeadSHA": "016ffb158171a8697d59a6f6ab416950d3217fc4",
+    "CreatedAt": "2026-12-15T20:32:21Z",
+    "UpdatedAt": "2026-12-15T20:54:27Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "repeated-work",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "missing-coalescing",
+      "serialization-allocation",
+      "synchronous-ui-work"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Open a desktop WebSocket remote workspace and obtain its remote environment",
+        "CriticalPath": "Authority resolution now waits for endpoint registration in the main process before the management connection can proceed. The cached environment request subsequently waits for token registration before returning to extension startup. Both registrations execute only URL parsing, map updates, and, for the first owner registration, listener setup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/remote/electron-browser/remoteAuthorityResolverService.ts: constructor registerRemoteResource, _setResolvedAuthority, _setAuthorityConnectionToken",
+            "Operation": "Invoke vscode:registerRemoteResource with an authority and endpoint URL.",
+            "Cardinality": "Normally one invocation for initial resolution and one for the environment token, per remote window/authority, not per extension, workspace file, or resolveAuthority caller. A token changed during pending resolution can cause another registration.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Resolution and token publication updated renderer-local state synchronously, with zero registration IPC calls.",
+            "CriticalPathEffect": "Adds a local IPC round trip before publishing the authority and another before publishing the environment."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/services/remote/common/abstractRemoteAgentService.ts: RemoteAgentConnection._createConnection; src/vs/workbench/services/remote/common/remoteAgentEnvironmentChannel.ts: getEnvironmentData",
+            "Operation": "Establish the remote management connection and request environment data over its channel.",
+            "Cardinality": "One cached management connection and one cached environment request per service, shared by callers.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same connection and environment request occurred; only the local authorization acknowledgments are new.",
+            "CriticalPathEffect": "Existing connection and remote-response latency remain prerequisites for environment-dependent startup."
+          }
+        ],
+        "ScalingInput": "Normally one workbench remote authority per window. Repeated consumers share _resolveAuthorityRequests and _environment; extension/file counts do not multiply registrations.",
+        "EffectiveConcurrency": "Registration handler bodies are synchronous on the main event loop despite their async signature. Management connection creation waits for resolution; environment token registration follows the environment response. Extension scanning can proceed concurrently after authority resolution.",
+        "CacheBehavior": "Cold resolution registers once; warm resolveAuthority calls return the existing deferred promise. getRawEnvironment caches its promise, including failure, rather than issuing requests repeatedly. The registry replaces the URL for the same owner/authority.",
+        "MechanismConfidence": "High: traced native extension startup, authority promise reuse, cached environment access, IPC validation, and the complete registration handler.",
+        "MagnitudeUncertainty": "Main-process scheduling latency was not measured, but the added handler has bounded local work and no downstream I/O. There is no evidenced slow or collection-scaling registration operation.",
+        "Verdict": "No reportable regression. The added constant-count local acknowledgments enforce authorization ordering; they do not fan out with remote files or extensions."
+      },
+      {
+        "Scenario": "Render remote images, fonts, or other browser-loaded resources in a desktop remote window",
+        "CriticalPath": "FileAccess/RemoteAuthorities produces the resource URI. Each actual custom-protocol invocation parses and authorizes the URL synchronously, then awaits the existing Electron net.fetch. Resource rendering waits for the response.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/protocol/electron-main/remoteResourceProtocol.ts: createRemoteResourceRequestHandler",
+            "Operation": "Fetch the authorized endpoint through Electron's network stack.",
+            "Cardinality": "One net.fetch per authorized protocol invocation, with existing browser/network cache effects. Rejected requests issue zero fetches; redirects no longer create follow-up requests.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Each invocation already forwarded one fetch, potentially followed by redirects. The PR does not introduce additional successful-resource fetches.",
+            "CriticalPathEffect": "The response remains on the resource-loading path. Authorization adds only local URL/map comparisons before the same fetch."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/server/node/remoteExtensionHostAgentServer.ts: handleRequest remote-resource branch; src/vs/server/node/webClientServer.ts: serveFile",
+            "Operation": "Stat the requested server file and, unless its ETag matches, open and stream it.",
+            "Cardinality": "For requests reaching the server, one stat; a matching ETag returns 304 without a file stream. Otherwise one stream. Built extension assets additionally retain their existing long-lived cache headers.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The identical server route, cache headers, ETag handling, and file-serving implementation serviced these requests.",
+            "CriticalPathEffect": "Existing server-side file access determines response readiness on cache misses or revalidation."
+          }
+        ],
+        "ScalingInput": "R actual resource protocol invocations and E registered owner/authority endpoints. Added authorization work is at most O(R × E); typical E follows open remote windows, normally one authority each, not workspace file count.",
+        "EffectiveConcurrency": "Authorization callbacks run synchronously on the main event loop and stop on the first match; existing asynchronous fetches can overlap. No per-resource registration IPC, new global serialization, or fetch burst is added.",
+        "CacheBehavior": "No new resource cache or retry loop. Existing network caching and server ETag/extension-asset caching remain. Endpoint URLs are parsed on registration and reused. An authorization miss returns an error without a network request.",
+        "MechanismConfidence": "High: traced markdown/CSS URI conversion through FileAccess and RemoteAuthorities, protocol authorization, fetch forwarding, and server-side file serving.",
+        "MagnitudeUncertainty": "Resource counts, open-window counts, and cache-hit rates vary. No timing data establish consequential main-thread cost for the small endpoint registry.",
+        "Verdict": "No high-confidence performance regression. The newly added scan is over connection endpoints, not files/resources, and expensive boundary counts are unchanged or reduced."
+      },
+      {
+        "Scenario": "Reconnect, rotate a connection token, reload, or close a remote window",
+        "CriticalPath": "Connection loss/re-resolution sends fire-and-forget revocations; a newly resolved endpoint must be acknowledged before publishing resolution. Token replacement is acknowledged before token publication. Reload/destruction synchronously removes that owner's registrations and listeners in main.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/remote/electron-browser/remoteAuthorityResolverService.ts: _clearResolvedAuthority, _setResolvedAuthority, _setAuthorityConnectionToken",
+            "Operation": "Revoke or replace a registered remote-resource endpoint.",
+            "Cardinality": "One invocation per explicit clear, successful resolution publication, or resolved WebSocket token update. The existing connection-loss and reconnect paths can each clear once. Repeated entries overwrite the same owner/authority key.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These lifecycle methods only changed renderer-local authority/token state.",
+            "CriticalPathEffect": "Revocations are not awaited; replacement registration gates resolution or token publication. The handler itself performs no filesystem/network work."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/services/remote/common/abstractRemoteAgentService.ts: RemoteAgentConnection._createConnection addressProvider; src/vs/workbench/services/extensions/common/abstractExtensionService.ts: _resolveAuthorityAgain",
+            "Operation": "Resolve an address and reconnect the existing management connection.",
+            "Cardinality": "Existing reconnect attempts; no new reconnect scheduling or retries are introduced by endpoint registration.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same lifecycle events initiated authority resolution and management reconnection.",
+            "CriticalPathEffect": "Reconnection still depends on resolver and network completion, with one additional local registration acknowledgment on successful resolution."
+          }
+        ],
+        "ScalingInput": "Connection/token lifecycle event count and currently live remote windows. Memory follows live owner/authority entries, not resource request history.",
+        "EffectiveConcurrency": "Clears are fire-and-forget; independent windows may register concurrently, with main processing each bounded handler synchronously. Pending registration completion is guarded against superseded authority requests/registrations. Event.once/Event.any disposes both owner lifecycle subscriptions when either fires.",
+        "CacheBehavior": "Clearing deletes the renderer registration promise and resolved-authority entry. Main overwrites or deletes authority endpoints. Reload/navigation and destruction delete owner maps; application disposal clears maps and unregisters the handler. Empty owner stores persist only until their still-live owner navigates/closes.",
+        "MechanismConfidence": "High: inspected callers, promise supersession guards, DisposableMap disposal, and Event.once/any/fromNodeEventEmitter listener removal.",
+        "MagnitudeUncertainty": "Real reconnection frequency is unknown, but there is no newly evidenced unbounded retention or expensive operation per event.",
+        "Verdict": "No reportable cleanup, cache-lifecycle, or concurrency regression. Registration state is replaced or removed rather than accumulated across reconnects and reloads."
+      },
+      {
+        "Scenario": "Use managed desktop remote resources or the browser workbench",
+        "CriticalPath": "Managed desktop resolution now awaits one registration invocation with an undefined endpoint. Managed resource requests still route through the existing main-to-renderer channel and loader. Browser token updates remain synchronous internally, with a resolved promise now awaited by environment retrieval.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/remote/electron-browser/remoteAuthorityResolverService.ts: _setResolvedAuthority",
+            "Operation": "Send an undefined endpoint for a managed remote authority.",
+            "Cardinality": "One local invocation per successful managed resolution, not per managed resource. No owner registry is allocated when no endpoint has existed.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Managed resolution set its URI delegate and completed without this registration invocation.",
+            "CriticalPathEffect": "One bounded local acknowledgment gates managed resolution."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/code/electron-main/app.ts: registerManagedRemoteResourceProtocol callback; src/vs/platform/protocol/electron-main/managedRemoteResourceProtocol.ts: createManagedRemoteResourceRequestHandler",
+            "Operation": "Route one managed resource request to its owning renderer and return its base64 response.",
+            "Cardinality": "One routed request/response per actual managed protocol invocation, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same router, channel, and managed handler were used.",
+            "CriticalPathEffect": "The resource waits for the owner's response, as before."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/remote/electron-browser/electronRemoteResourceLoader.ts: doRequest",
+            "Operation": "Read the browser resource or use fileService.readFile through its existing provider.",
+            "Cardinality": "One selected read branch per routed managed resource request; no additional reads are caused by registration.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same browser-resource/file-service reads occurred.",
+            "CriticalPathEffect": "Existing read completion precedes resource response construction."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/remote/electron-browser/electronRemoteResourceLoader.ts: doRequest; src/vs/platform/protocol/electron-main/managedRemoteResourceProtocol.ts: createManagedRemoteResourceRequestHandler",
+            "Operation": "Encode resource bytes to base64 in the renderer and decode them in main.",
+            "Cardinality": "Once per managed response, proportional to its existing payload size.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical full-response encoding and decoding already occurred.",
+            "CriticalPathEffect": "Existing transformation remains on the response path."
+          }
+        ],
+        "ScalingInput": "Managed resolution lifecycle count and requested resource bytes. The browser-only implementation adds no Electron boundary or collection traversal.",
+        "EffectiveConcurrency": "The new managed registration handler does bounded synchronous work. Existing routed reads remain asynchronous and are not newly globally limited or multiplied. Browser code only adds an async-function/promise completion boundary.",
+        "CacheBehavior": "Existing authority/environment promise reuse applies. Managed loader caching and serialization behavior are not changed. Browser token update adds no cache or I/O.",
+        "MechanismConfidence": "High: inspected both resolver implementations, managed protocol routing, and the loader's read/encoding branches.",
+        "MagnitudeUncertainty": "Underlying file-provider implementations and individual read durations vary, but their frequency and placement are unchanged.",
+        "Verdict": "No reportable regression. Existing managed read/serialization costs are not introduced or amplified, and the extra resolution acknowledgment is constant-count local work."
+      },
+      {
+        "Scenario": "Launch the desktop application and initialize protocol support",
+        "CriticalPath": "registerRemoteResourceProtocol now runs during setupProtocolUrlHandlers before opening the first window, rather than after window opening. It allocates empty maps and installs IPC/protocol handlers; no endpoints or resources are fetched.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "One registration per application lifetime; initial allocations are constant and endpoint ownership is allocated lazily.",
+        "EffectiveConcurrency": "Synchronous constant-size initialization on the main event loop, with disposal registered on the application.",
+        "CacheBehavior": "The registry starts empty. No speculative resource read, network warmup, cache population, or per-window allocation happens at this stage.",
+        "MechanismConfidence": "High: inspected application startup ordering and the entire registration function.",
+        "MagnitudeUncertainty": "Startup timing was not profiled; the moved setup contains no expensive I/O or collection-sized work.",
+        "Verdict": "No actionable eager-work or startup regression. Moving handler setup earlier does not move resource fetching or remote connection work earlier."
+      },
+      {
+        "Scenario": "Run Electron unit tests covering remote resource authorization",
+        "CriticalPath": "The harness starts its fixture servers before tests. Authorization tests lazily create owner windows, invoke registration, and await fixture resource responses; teardown destroys windows and closes servers.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "test/unit/electron/index.js: remoteResourceServer and otherRemoteResourceServer setup",
+            "Operation": "Bind localhost HTTP fixture servers and serve test fetches.",
+            "Cardinality": "Two fixed servers started concurrently per harness process, versus one previously. Test requests are a finite set and redirects do not reach the second server.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One localhost fixture server was bound and used by the existing resource-loading test.",
+            "CriticalPathEffect": "Server binding is on harness startup; fixture responses are awaited only by relevant tests."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "test/unit/electron/index.js: vscode:test-register-remote-resource and vscode:test-remote-resource-owner handlers",
+            "Operation": "Create/load owner fixture windows and execute registration IPC in their renderers.",
+            "Cardinality": "Lazily keyed by the fixed default/first/second owner labels used by these tests; at most three such owner windows remain live simultaneously and all are destroyed at harness exit.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The existing image-loading test created its own temporary window, without these owner-registration fixtures.",
+            "CriticalPathEffect": "Relevant authorization/lifecycle tests await fixture loading and invocation; unrelated tests do not create these windows."
+          }
+        ],
+        "ScalingInput": "Fixed fixture count and finite new test cases, not production resource count or the number of unrelated test files within a harness process.",
+        "EffectiveConcurrency": "Both fixture server binds run in Promise.all. Test fetch loops await sequentially; fixture windows are lazy. Teardown closes servers concurrently and destroys retained owner windows.",
+        "CacheBehavior": "Owner windows are reused by label until explicitly destroyed; request traces are reset between fetch operations. No growing cross-run cache is introduced.",
+        "MechanismConfidence": "High: inspected fixture creation, per-request trace reset, label reuse, and final teardown.",
+        "MagnitudeUncertainty": "Additional test-runtime cost is not measured; fixture cardinality is statically bounded.",
+        "Verdict": "No reportable product performance regression or unbounded test-resource lifecycle issue. Added fixture overhead is bounded and tied to the new coverage."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 10 changed files and every diff page against base e2f9cd9bf6eefa6d4562de0e71cfd02e60a5b1e5. Traced startup, initial resolution/environment retrieval, resource loading, reconnect/token/owner lifecycle, managed/browser paths, and test fixtures, including cache cardinality and expensive boundaries. No high-confidence diff-introduced performance regression or concrete performance-regression fix was established. Static analysis only; runtime duration and prevalence were not measured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-17T06:40:23.534865518Z",
+    "CompletedAt": "2026-12-17T06:43:27.522192076Z",
+    "WallClockMilliseconds": 183987,
+    "ModelCalls": 12,
+    "InputTokens": 570766,
+    "OutputTokens": 7286,
+    "TotalTokens": 578052,
+    "ReasoningTokens": 1913,
+    "CacheReadTokens": 499149,
+    "CacheWriteTokens": 71581,
+    "APIDurationMilliseconds": 160220,
+    "ToolCalls": 54,
+    "NanoAIUnits": 30179940000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 499149,
+      "cache_write": 71581,
+      "input": 36,
+      "output": 7286
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

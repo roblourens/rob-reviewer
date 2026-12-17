@@ -1,0 +1,329 @@
+{
+  "PullRequest": {
+    "Number": 353642,
+    "Title": "Agents window: keep files in the configured files.encoding when the agent reads and edits them",
+    "Body": "Fixes #333141\n\n**Before:** With `\"files.encoding\": \"windows1252\"`, the agent in the Agents window read a Windows-1252 file as UTF-8, so every accented character came through as `�`. When it then edited the file, it wrote UTF-8 into the Windows-1252 file, which mixed the two encodings (or converted the whole file on a full rewrite), so the editor showed `aÃ±o`. The Changes diff decoded the original side as UTF-8 too, showed `ï¿½`, and marked untouched lines as changed.\n\nhttps://github.com/user-attachments/assets/70344f18-b62a-4174-9ca1-78e74039c8c9\n\n**After:** The agent reads such files correctly, and files it edits or creates stay in the configured encoding. Only the lines it changed show up in the Changes diff (Branch, Session and Last Turn), and discarding a turn's changes keeps the user's own edits and the file's encoding. If a file isn't valid text in that encoding either, the agent is told it can't edit it instead of corrupting it. With the default `utf8` setting nothing changes.\n\nhttps://github.com/user-attachments/assets/dfe56a8a-9dd3-4fc8-aef7-9c6c8485dedb\n\n\u003cdetails\u003e\n\u003csummary\u003eDetails\u003c/summary\u003e\n\n**Root cause:** the Copilot runtime's built-in file tools (`view`, `edit`, `create`, `apply_patch`) only read and write UTF-8, and nothing told the agent host about `files.encoding`. Separately, the git-blob and session-db resource providers decoded content as UTF-8 before handing it to the client, and the edit line counts, turn/session/Working Set diffs, discard and Working Set merges decoded snapshots as UTF-8.\n\n**What changed**\n\n- The global `files.encoding` value is mirrored to the agent host root config as `filesEncoding` (`agentHost: { key }` on the setting).\n- New process-wide `IAgentHostToolFileEncodingService` (`node/shared/toolFileEncoding.ts`), used from the Copilot session's tool hooks:\n  - **Reads never touch the file.** After a `view`, the post-tool hook replaces lines of the result that contain `U+FFFD` with the same lines decoded in the configured encoding. It handles `view_range`, CRLF, line-number prefixes and left-out lines, and leaves a line alone when it can't tell which line it is.\n  - **Edits:** the runtime needs the file as UTF-8 while an edit tool runs, so after the edit is tracked (which waits for and blocks the host's discards of the file), the pre-tool hook converts it, and the last lease writes the result back in the configured encoding. Each file takes an edit coordinator hold before it's converted and keeps it until it's written back, so discards of it wait. Leases are keyed by real path, so chats and path aliases share one hold. A tool call is registered under its agent and id (a subagent's tool call id can repeat another agent's) before it waits for anything, and its files are released when it completes, through its post-tool hook or its completion event (which also covers calls without hooks and provisional Fusion phases), or when its chat is disposed, also before or while they are converted. Going idle doesn't release them, because a background subagent's edit can outlast the turn.\n  - A conversion or write-back only writes when the file still has the content it read (by content, not mtime), never recreates a deleted file, and puts the previous content back when a write fails part way. There's no atomic compare-and-write, so this narrows a conflict with another writer to the write itself.\n  - Only files that aren't UTF-8, have no NUL byte and convert back to exactly the same bytes are converted. An edit of a file that isn't UTF-8 and isn't exact text in the configured encoding (for example one with bytes Windows-1252 leaves undefined), or that can't be converted, is denied with a localized reason. ASCII files and new files are tracked without rewriting, so non-ASCII text the agent adds is saved in the encoding. Text the encoding can't represent (e.g. emoji) keeps UTF-8 rather than losing characters.\n  - Edit snapshots in `FileEditTracker` read through the service, so recorded before/after content keeps the file's own bytes. Both sides decode with the configured encoding when either isn't UTF-8, so line counts and edit attribution match what the editor shows. Text that still decodes with `U+FFFD` (for example from other providers) is counted byte for byte, so a changed accent counts.\n- `GitBlobResourceProvider` and `SessionDbResourceProvider` return raw bytes when the client asks for Base64, as the client file system provider does, so the renderer decodes both diff sides with the file's encoding. Clients asking for UTF-8 get the old behavior.\n- `fileEditText.ts`: diff equality and line counts compare contents one character per byte when either side isn't UTF-8, so an accent-only change isn't hidden. Discard and Working Set merges decode non-UTF-8 text the same way, so a line-based merge keeps every byte. Contents in different encodings (non-UTF-8 bytes with non-ASCII UTF-8 text) aren't merged, and non-UTF-8 contents with control characters other than whitespace stay binary (whole file only), as before.\n\n**Not covered:** only the user-level `files.encoding` is honored (not workspace, `[lang]` overrides or `files.autoGuessEncoding`), since agent host setting sync is global. Only the Copilot provider's runtime tools use the conversion. Shell commands and `grep`/`rg` still see raw bytes. While an edit tool runs, the file is UTF-8 on disk; a writer that saves the file during that time gets its text written back in the configured encoding. Doing the conversion at the SDK's file I/O boundary would remove that window, which needs SDK support.\n\n**Testing**\n\n- Unit tests (node runner): `npx mocha test/unit/node/index.ts --delay --ui=tdd --exit` with `--run` for toolFileEncoding, copilotAgentSession, copilotAgent, fileEditTracker, agentService (node and common), agentHostResourceProviders, agentHostFileEditRevert, workingSetFileContents, sessionDiffAggregator, fileEditAccept, agentHostServices, agentHostChangesetStrategy, agentHostAcceptChangesOperationHandler, the workingSet suites, protocolServerHandler, agentHostSchema, agentHostConfigurationSync and configurationRegistry: 5594 passing, 21 pending, 0 failing. New cases cover same-length changes and deletions between read and write, writes failing after truncation, undefined bytes, CRLF and ambiguous ranged views, edits converted only while tracked, files held until their tool call completes (also across idle, for provisional Fusion phases, for a subagent's call that repeats the root's id, and when it completes before or while they're converted) with discards waiting until they're written back, mixed-encoding discards, and accent-only line counts and attribution (also next to a DOS end-of-file character).\n- Agent host E2E: the binary changeset conformance test now passes for the VS Code agent host too, so its expected-failure marker and known-issue entry are removed (`./scripts/test-agent-host-e2e.sh --grep \"binary changeset references preserve both byte sequences\"`: passed).\n- `pnpm run typecheck-client`, `pnpm run oxlint` on the changed files, `pnpm run valid-layers-check`: passed.\n- Manually in Code OSS (Agents window, local Copilot session, `files.encoding: windows1252`, throwaway git repo), checked with `xxd` and `git diff`: full, ranged and CRLF views returned correct text and left file bytes and mtime unchanged; edit, create, `apply_patch`, ASCII append and an accent-only edit wrote Windows-1252 bytes, and the accent-only edit counted as `+1 -1`; an edit of a file with an undefined byte was denied and left the file as it was; Branch and Last Turn diffs showed only the changed lines; Branch discard restored the original bytes; a Last Turn discard after a later user edit restored the turn's line and kept the user's line, byte for byte.\n\n\u003c/details\u003e\n",
+    "URL": "https://github.com/microsoft/vscode/pull/353642",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "benibenj",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "2fb9e53e15e76a6f7c5ef447d90b74d8d37ef6b1",
+    "HeadRef": "agents/fix-and-prove-issue-333141-agent-host",
+    "HeadSHA": "acb13cbc9e10c15d19151c56b5a66bbca6c07ba2",
+    "CreatedAt": "2026-12-15T16:21:58Z",
+    "UpdatedAt": "2026-12-15T22:43:26Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-3ED0BBF27C3C",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/shared/toolFileEncoding.ts",
+      "Side": "RIGHT",
+      "Line": 116,
+      "Severity": "medium",
+      "Confidence": 0.98,
+      "ConfidenceRationale": "The new post-tool hook explicitly awaits fixReadResult, which unconditionally buffers the complete file after the encoding/U+FFFD guards. FileService.readFile buffers the entire stream and has no default size limit. Range handling only changes line alignment, not the amount read or decoded; exact duration depends on file size and storage.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "eager-work",
+      "PerformanceResource": "Full-file filesystem bytes, decoded/encoded buffers, strings, and per-line arrays on the agent-host process",
+      "PerformanceScaling": "For K qualifying views of an N-byte/L-line file, the added work is O(K*N) bytes read and transformed plus O(K*L) line objects, independent of the requested range size. There is no content cache or in-flight joining; concurrent views can each allocate their own full-file representations.",
+      "PerformanceOutcome": "Delayed tool results and agent progress, increased I/O, and CPU/GC and peak-memory pressure for large files",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "After the SDK's view operation, the host post-tool hook returned its result without performing another full-file filesystem read or constructing full-file decoded strings and line arrays.",
+      "ChangedBehavior": "Every successful local view containing U+FFFD with a supported non-UTF-8 files.encoding now rereads the entire file, round-trip decodes/encodes it, and constructs both full-file line arrays before returning even a small view_range.",
+      "CausalDiffEvidence": "The added readFile(resource) at line 116 and full-file decoding/splitting at line 124 are reached through the newly awaited _fixReadResult in copilotAgentSession.ts:12420. Before this PR, ordinary view results returned without this host-side reread or decoding.",
+      "Title": "Bound encoding repair to the requested view range",
+      "Impact": "With files.encoding=windows1252, inspecting a few accented lines of a large CSV or log can stall the agent while the host rereads and transforms the entire file, with substantial transient memory and GC pressure. Reading successive ranges repeats that cost even when the file is unchanged.",
+      "Evidence": "fixReadResult:110-124 reads without length, limits, or cancellation, calls _decode (iconv.decode plus iconv.encode at 310-314), then splits two full-file strings. firstLine is only passed to fixLines after that work. copilotAgentSession.ts:12535-12550 accepts ranged views and awaits the service. FileService.doReadFile at fileService.ts:572-586 collects the complete stream into a buffer; validateReadFileLimits at 766-770 only limits reads when an explicit size is supplied.",
+      "Recommendation": "Pass the required range through to the repair service and use the existing readFileStream API with incremental decoding to retain only the needed lines and stop once they are resolved. Preserve the existing conservative fallback for ambiguous output instead of requiring full-file materialization for every view."
+    },
+    {
+      "ID": "PERF-ECBAA3B6373A",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/fileEditText.ts",
+      "Side": "RIGHT",
+      "Line": 67,
+      "Severity": "medium",
+      "Confidence": 0.97,
+      "ConfidenceRationale": "The validator calls TextDecoder.decode and discards its complete string, and each successful caller then decodes the same bytes again. The common single-source Working Set path invokes pair decoding twice for classification and once for counts. This allocation and main-thread execution are explicit; the resulting pause duration depends on snapshot sizes.",
+      "PerformanceCategory": "gc",
+      "MechanismFamily": "serialization-allocation",
+      "PerformanceResource": "Discarded full-file JavaScript strings and synchronous UTF-8 decoding CPU on the agent-host main thread",
+      "PerformanceScaling": "Extra allocation/decoding grows with total snapshot bytes actually recomputed after file-identity deduplication and incremental reuse. A normal single-source Working Set refresh adds three validation decodes per snapshot side; unchanged files carried over by incremental refresh do not incur that cost.",
+      "PerformanceOutcome": "Higher allocation and GC pressure, blocked host event-loop time, and slower edit/Changes processing",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Diff aggregation and Working Set equality decoded each snapshot once per comparison/count operation. FileEditTracker converted each snapshot directly to a string without a separate allocating UTF-8 validation pass.",
+      "ChangedBehavior": "Valid UTF-8 snapshots, including the default files.encoding=utf8 case, are fully decoded once for validation and again to produce the actual text. All validation strings are immediately discarded on the agent-host main thread.",
+      "CausalDiffEvidence": "The new isUtf8 implementation allocates a complete decoded string at line 67. The new decodeFileEditDiffTexts at lines 53-56 validates both snapshots with it before decoding both again; changed call sites replace the previous single decodes in sessionDiffAggregator and workingSetSources. Copilot snapshot decoding also newly uses this validator through toolFileEncoding.decodeTexts.",
+      "Title": "Avoid allocating decoded snapshots just to validate UTF-8",
+      "Impact": "Opening or refreshing Changes for multi-megabyte edited files now allocates and scans additional full snapshot strings, even for ordinary UTF-8 files. Repeated edits and multi-file refreshes add host event-loop stalls and GC pressure before diff results can be published.",
+      "Evidence": "fileEditText.ts:53-56 calls contents.every(isUtf8) and then decode for each content; isUtf8:65-68 performs a fatal TextDecoder.decode solely to return true. workingSetSources.ts:64-67 calls the pair decoder through changed in both pending and unchanged filters. For a single pending source, findWorkingSetEnds returns its contents directly, then sessionDiffAggregator.ts:427 invokes the pair decoder again for counts. Consequently that ordinary Working Set refresh adds three discarded validation decodes of each side. NodeWorkerDiffComputeService offloads actual diff computation, but these added decodes execute before worker.postMessage on the host thread.",
+      "Recommendation": "Use a non-allocating UTF-8 validator on this Node-only path, or reuse the strings produced by successful fatal decoding instead of decoding again. Keep the existing paired Latin-1 fallback and BOM behavior."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "repeated-work",
+      "serialization-allocation",
+      "boundary-fanout",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Connect/reconnect an Agents window or change the global files.encoding setting",
+        "CriticalPath": "The existing handshake/configuration-mirroring path sends the setting before subsequent tools consult host root configuration. Registering the encoding service does not itself load iconv or read user files.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/browser/agentHostProtocolClient.ts:753-785,1909",
+            "Operation": "Dispatch the root-configuration patch over the existing local/remote host connection.",
+            "Cardinality": "One additional scalar key in the existing connect/reconnect patch; a relevant user-setting change is included in one configuration-event patch per connected target, not per file or chat.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same configuration synchronization dispatched other mirrored settings, without filesEncoding.",
+            "CriticalPathEffect": "Configuration must arrive before tools can use the updated encoding; no new startup file-processing phase is added."
+          }
+        ],
+        "ScalingInput": "Connected host targets and relevant user-setting changes; independent of repository file count.",
+        "EffectiveConcurrency": "Existing configuration-event batching and transport dispatch remain unchanged; this diff adds no per-file fan-out.",
+        "CacheBehavior": "Host root configuration is read from existing in-memory state. UTF-8/UTF-16 excluded settings bypass conversion. Iconv remains unloaded until a supported non-default encoding is used.",
+        "MechanismConfidence": "High: traced the setting descriptor through registry-driven synchronization and the service's early-return/lazy-import paths.",
+        "MagnitudeUncertainty": "Exact connection latency is unmeasured; the payload increase is a single short string.",
+        "Verdict": "No separate reportable startup/configuration regression."
+      },
+      {
+        "Scenario": "Agent views a legacy-encoded local file, including narrow or repeated view_range requests",
+        "CriticalPath": "The runtime post-tool hook awaits _fixReadResult, which awaits filesystem reading and synchronous conversion/line construction before the repaired tool result can return.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/shared/toolFileEncoding.ts:110-124",
+            "Operation": "Read the entire viewed file through IFileService.readFile without a length or size limit.",
+            "Cardinality": "One added whole-file read for every successful local view whose result contains U+FFFD and whose configured encoding is supported; repeated ranges and concurrent views are not joined.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The host post-tool hook returned the SDK view result without this additional whole-file read.",
+            "CriticalPathEffect": "Directly delays the view result and subsequent agent progress; all bytes are buffered before repair."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/shared/toolFileEncoding.ts:_loadIconv",
+            "Operation": "Dynamically import the iconv module and its loader dependencies on first non-default encoding use.",
+            "Cardinality": "One memoized import promise per process-wide service, shared by simultaneous callers; warm calls reuse it.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No tool-result encoding-repair import occurred.",
+            "CriticalPathEffect": "The first eligible repair waits for module loading; subsequent repairs still repeat file reading and conversion."
+          }
+        ],
+        "ScalingInput": "K qualifying views of an N-byte/L-line legacy file, including realistic large CSVs or logs. Requested output size does not bound the new work.",
+        "EffectiveConcurrency": "Each repair independently reads and materializes its file; no per-resource sequencer or global limiter is used by fixReadResult. Conversion executes synchronously on the host event loop after the read.",
+        "CacheBehavior": "Only the iconv import is cached. There is no file-content cache, negative repair cache, or in-flight read coalescing. UTF-8 configuration and results without U+FFFD skip repair.",
+        "MechanismConfidence": "High: the awaited call chain, unconditional whole-file read after guards, and full-file round-trip decoding and splitting are explicit.",
+        "MagnitudeUncertainty": "File-size prevalence, storage speed, and pause duration are unmeasured; they affect severity, not the demonstrated read/allocation amplification.",
+        "Verdict": "Reported the unbounded whole-file repair of bounded views as an introduced medium-severity regression."
+      },
+      {
+        "Scenario": "Agent edits, creates, or applies a multi-file patch with a non-default encoding; overlapping tools, cancellation, and chat disposal",
+        "CriticalPath": "Pre-tool hooks first wait for checkpoints and edit tracking, then acquire encoding leases before the SDK edit runs. Post-tool release/write-back precedes completion snapshots. Host discards wait on editing holds until conversion ownership is released.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/shared/toolFileEncoding.ts:getRealPath,readFile,acquireForEdit",
+            "Operation": "Resolve real paths for snapshot reads and encoding acquisition.",
+            "Cardinality": "For one ordinary existing local file with non-default encoding, one realpath for each of the two snapshots and one for acquisition; a nonexistent path may additionally resolve its parent. Patch paths are extracted uniquely, and alias acquisitions share the same held-file entry.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Snapshot reads went directly to IFileService; encoding-related realpath calls did not occur.",
+            "CriticalPathEffect": "Awaited before reading snapshots or acquiring the lease. Independent paths can progress concurrently."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/shared/toolFileEncoding.ts:_convertToUtf8,_replace,_writeBack,readFile",
+            "Operation": "Read, compare, and temporarily transcode legacy file bytes, then restore the configured encoding after editing.",
+            "Cardinality": "For an isolated successful edit of a changed legacy file: six host content reads including the two snapshots, plus two encoding writes, versus two snapshot reads previously; SDK-owned edit I/O is additional and pre-existing. Overlapping leases share the initial conversion and last-lease write-back. Already non-ASCII UTF-8 files need only the acquisition inspection read; ASCII files are held without an initial rewrite.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The host took before/after snapshots but did not transcode files around SDK edits.",
+            "CriticalPathEffect": "Conversion gates SDK editing, and write-back gates post-tool completion and waiting host discards."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/shared/fileEditTracker.ts:_processCompletedEdit; src/vs/platform/agentHost/node/sessionDatabase.ts:storeFileEdit",
+            "Operation": "Persist before/after snapshots and counts.",
+            "Cardinality": "One stored record per attributed completed file edit, as before; no new database fan-out is introduced.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same snapshots were persisted after direct UTF-8 string decoding.",
+            "CriticalPathEffect": "Existing completed-edit processing waits for persistence; text preparation now also incurs the reported validation allocations."
+          }
+        ],
+        "ScalingInput": "Unique patch paths and simultaneously active real-path leases, plus file byte sizes; not every historical edit retains an encoding lease.",
+        "EffectiveConcurrency": "Promise.all/Promise.allSettled starts independent file acquisitions and releases concurrently; a SequencerByKey serializes conversion/read/write-back for each real path, not globally. Tool registrations are removed on denial, errors, completion events including provisional phases, post hooks, or chat disposal. Idle intentionally retains active background-tool ownership.",
+        "CacheBehavior": "A process-wide held-file map shares original/UTF-8 buffers only while leases are active. Last release deletes the entry. UTF-8 configuration avoids acquisition filesystem work. Iconv import is shared and lazy.",
+        "MechanismConfidence": "High: inspected session hooks, coordinator, tracker snapshots, shared real-path ownership, and lifecycle tests.",
+        "MagnitudeUncertainty": "Patch sizes, active background-edit duration, and filesystem latency are unmeasured. Conversion adds necessary I/O for the chosen compatibility strategy; no additional high-confidence actionable scheduling/retention bug was established.",
+        "Verdict": "No separate finding for necessary conversion I/O or lease lifetime. The shared allocating UTF-8 validator is covered by the second reported finding."
+      },
+      {
+        "Scenario": "Open Branch, Session, Last Turn, or Working Set historical content in a diff editor",
+        "CriticalPath": "The file-system provider requests content over the host connection; the host resolves trusted ownership and reads Git/database bytes, serializes the response, and the client decodes it before its editor can render the content.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/common/agentHostFileSystemProvider.ts:529-539",
+            "Operation": "Request resourceRead with Base64 and decode the returned payload, using the existing local/remote connection.",
+            "Cardinality": "One resource request per actual fetched content side, bounded to ten active provider reads; an already-loaded editor/model can avoid a new fetch.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The client already requested Base64, but Git/session providers returned UTF-8 strings instead.",
+            "CriticalPathEffect": "Content retrieval is required to populate the diff side."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/resourceProviders/gitBlobResourceProvider.ts:read; src/vs/platform/agentHost/node/agentHostGitService.ts:getRepositoryRoot,getSubmoduleRoot,showBlob",
+            "Operation": "Resolve repositories/submodules and run git show for a requested historical blob.",
+            "Cardinality": "One git show per fetched Git content side, with the existing 32 MiB output cap. Cold root resolution performs rev-parse per distinct lookup key and joins pending lookups; positive and legitimate not-a-repository results are cached. Existing submodule metadata probes scale with relevant repository/submodule depth, not newly with encoding.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Exactly the same ownership/repository/blob path ran, then decoded the blob as UTF-8.",
+            "CriticalPathEffect": "Historical content waits for these existing operations before response serialization."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/resourceProviders/sessionDbResourceProvider.ts:read,_readFileEditContent,_readWorkingSetBaseline",
+            "Operation": "Read a recorded snapshot, or reconstruct a Working Set baseline from that file's records.",
+            "Cardinality": "One snapshot-content lookup for a direct before/after reference; a rebased baseline follows the existing per-file record reconstruction. Database reads serialize by file path.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same database operations ran and their selected bytes were decoded as UTF-8.",
+            "CriticalPathEffect": "Required before returning the requested content bytes."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/resourceProviders/gitBlobResourceProvider.ts:74; src/vs/platform/agentHost/node/resourceProviders/sessionDbResourceProvider.ts:40",
+            "Operation": "Encode requested raw content as Base64 instead of lossy UTF-8 text.",
+            "Cardinality": "One byte-preserving serialization per fetched side; Base64 expands payloads to approximately four-thirds of input bytes before transport framing.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Providers produced UTF-8 strings regardless of the requested encoding.",
+            "CriticalPathEffect": "Encoding and client decoding occur before the diff model receives bytes."
+          }
+        ],
+        "ScalingInput": "Fetched content sides, bytes per side, distinct repository lookup keys, and relevant per-file snapshot records; existing provider/model reuse avoids counting every visible row as a fetch.",
+        "EffectiveConcurrency": "Client filesystem reads have a ten-request limiter. Repository-root lookups coalesce per key. Snapshot database reads sequence per path. Serialization runs on the host after each read.",
+        "CacheBehavior": "Repository roots have positive/negative caching and in-flight joining. Provider reads still fetch requested content when invoked; the diff does not add a new cache or invalidate editor models. Base64 preserves binary/legacy bytes intentionally.",
+        "MechanismConfidence": "High: traced the client limiter/request, both providers, Git root caching, git show subprocess, and database snapshot access.",
+        "MagnitudeUncertainty": "Payload sizes, cache/model hit rates, and transport latency are unmeasured. The required byte-preserving serialization does not by itself establish an actionable regression.",
+        "Verdict": "No separate finding: boundary counts and placement are unchanged, and the serialization change implements the required raw-byte contract."
+      },
+      {
+        "Scenario": "Compute or refresh Session/Turn statistics and Working Set classifications after edits or when opening Changes",
+        "CriticalPath": "Snapshot database reads precede synchronous text preparation, worker diff computation, and publication of Changes. Copilot completed-edit processing similarly prepares strings before counting/persisting its edit.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/sessionDiffAggregator.ts:computeSessionDiffs,computeUnionedDiffs,computeWorkingSetFiles,computeTurnsDiffs; src/vs/platform/agentHost/node/workingSetFileContents.ts:computeWorkingSetFileContents",
+            "Operation": "Load edit rows and the before/after snapshots used for each effective file identity or Working Set source.",
+            "Cardinality": "Ordinary Session/Turn aggregation reads up to two endpoint records per recomputed identity, not per historical edit. Working Set reconstruction reads relevant unaccepted records for effective non-subsumed sources. Forked duplicate records are grouped; incremental reuse carries untouched files forward.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same grouped database reads ran before direct text decoding.",
+            "CriticalPathEffect": "Required input for comparison/counting before publishing Changes."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/platform/agentHost/node/fileEditText.ts:isUtf8,decodeFileEditDiffTexts; src/vs/platform/agentHost/node/shared/toolFileEncoding.ts:decodeTexts",
+            "Operation": "Decode complete byte arrays into throwaway validation strings, then decode again for actual diff/equality text.",
+            "Cardinality": "One extra full decode per valid UTF-8 content passed to these helpers. In a normal single-source Working Set refresh, both classification filters and the final counts each validate both sides, adding three discarded decodes per side.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Each comparison/count preparation decoded each side once and did not allocate a separate validation string.",
+            "CriticalPathEffect": "New synchronous CPU/allocation runs on the host before worker requests or equality decisions; default UTF-8 configuration does not bypass it."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/diffComputeService.ts:_callWorker",
+            "Operation": "Serialize original/modified strings with worker.postMessage to the existing single diff worker.",
+            "Cardinality": "Normally one count request per net-changed recomputed identity; existing Working Set rebases use two detailed-diff requests per drift merge. FileEditTracker can now additionally recount bytewise when lossy text differs, while normal UTF-8 edits retain one count request.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same worker performed normal count/rebase requests; the bytewise fallback recount did not exist.",
+            "CriticalPathEffect": "Changes publication or completed-edit processing waits for results. Validation happens before issuance and is not offloaded."
+          }
+        ],
+        "ScalingInput": "Total bytes of recomputed effective snapshots and retained unaccepted records, after file-identity deduplication, source subsumption, folder filtering, and incremental reuse.",
+        "EffectiveConcurrency": "Changeset recomputations are sequenced by owner/kind and queued Working Set refreshes coalesce. Per-identity work is started with promises, database contents sequence per file, synchronous decoding occupies the host event loop, and actual diff tasks use one worker.",
+        "CacheBehavior": "Single-source incremental Session and single-resource Working Set refreshes reuse unaffected results; multi-source Session aggregation recomputes grouped endpoints as before. No validation/decode reuse is added; validation strings are discarded on every invocation.",
+        "MechanismConfidence": "High: compared old single-decode hunks with new helper calls and traced classification filters, incremental skips, database sequencing, and worker dispatch.",
+        "MagnitudeUncertainty": "Snapshot sizes and refresh frequency determine the pause/GC magnitude; the added full-string allocations and their multiplicity are statically established.",
+        "Verdict": "Reported the allocating UTF-8 validation as an introduced medium-severity regression; no new database fan-out finding."
+      },
+      {
+        "Scenario": "Discard a turn's changes while preserving user edits, or accept/discard a Working Set range",
+        "CriticalPath": "Host operations wait for the relevant editing holds, obtain snapshots/current bytes, compute merges or hunks, then conditionally apply filesystem/database updates. Existing contiguous whole-file revert fast paths avoid text merging.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentHostFileEditRevert.ts:prepare,_read,_replace,_delete",
+            "Operation": "Read current file bytes, reread before replacement, then write/create/delete the reverted file; undo can perform another conditional replacement.",
+            "Cardinality": "For an ordinary applied revert, one preparation read and one pre-write verification read followed by one mutation per effective file; unchanged/already-reverted paths skip mutation. Counts are unchanged by this diff.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same conditional filesystem operations ran for UTF-8 reverts; legacy-encoded drift could not be merged.",
+            "CriticalPathEffect": "The discard action must await these reads and writes; an in-progress encoding lease can additionally delay entry until write-back."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/agentHostFileEditRevert.ts:_mergeRevert; src/vs/platform/agentHost/node/workingSetFileContents.ts:computeWorkingSetRangeChanges,rebaseUntrackedChange",
+            "Operation": "Request detailed diffs for three-way merges or hunks for range selection from the existing diff worker.",
+            "Cardinality": "Two detailed-diff requests per nontrivial reverted step/drift merge, or one hunk request per range split; contiguous byte-for-byte revert paths avoid these. Newly supported non-UTF-8 text now uses the same merge algorithm as UTF-8.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same UTF-8 merge/range paths used these worker requests; non-UTF-8 text failed validation rather than completing a supported merge.",
+            "CriticalPathEffect": "Merges/hunks complete before changes can be applied."
+          }
+        ],
+        "ScalingInput": "Effective files, nontrivial recorded steps, snapshot sizes, and user-drift merges, excluding no-op steps and contiguous whole-file restoration.",
+        "EffectiveConcurrency": "Coordinator runExclusive serializes host changes per file and waits for active edits with the existing timeout. Revert steps are processed in reverse sequence; each step issues two worker requests together, but one worker executes the computation.",
+        "CacheBehavior": "No new persistent merge cache; per-operation codecs are ephemeral. Encoding leases are released on completion/disposal and are not held merely for past turns. Whole-file byte-match fast paths remain.",
+        "MechanismConfidence": "High: inspected revert fast paths, conditional apply/undo, coordinator ownership, range splitting, and drift-rebase call chains.",
+        "MagnitudeUncertainty": "History length and amount of user drift are unmeasured. Legacy-text merges add work because previously unsupported operations can now succeed, not because an existing successful path gained new boundary fan-out.",
+        "Verdict": "No separate finding beyond the shared allocating validator. No independently proven cleanup, catastrophic retention, or concurrency regression."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over all 24 changed files and every diff page against base 2fb9e53e15e76a6f7c5ef447d90b74d8d37ef6b1. Submitted two introduced medium-severity findings: whole-file rereading/materialization on ranged view repair, and discarded full-string UTF-8 validation decodes throughout snapshot processing. Traced configuration sync, reads, edit ownership and cleanup, historical-resource transport, aggregation, and revert/range operations with cold/warm caches and effective concurrency. Static read-only review; no performance regression fix with qualifying provenance was identified. The guide document tool returned only a size-limited preview; the enabled skill instructions and learned-regression guidance were available."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-17T06:12:49.565117775Z",
+    "CompletedAt": "2026-12-17T06:19:35.487087162Z",
+    "WallClockMilliseconds": 405921,
+    "ModelCalls": 20,
+    "InputTokens": 1792903,
+    "OutputTokens": 14388,
+    "TotalTokens": 1807291,
+    "ReasoningTokens": 5158,
+    "CacheReadTokens": 1658154,
+    "CacheWriteTokens": 134689,
+    "APIDurationMilliseconds": 375814,
+    "ToolCalls": 93,
+    "NanoAIUnits": 64653790000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1658154,
+      "cache_write": 134689,
+      "input": 60,
+      "output": 14388
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
