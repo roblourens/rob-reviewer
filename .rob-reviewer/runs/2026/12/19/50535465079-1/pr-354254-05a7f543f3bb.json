@@ -1,0 +1,370 @@
+{
+  "PullRequest": {
+    "Number": 354254,
+    "Title": "agentHost: reduce first-send delays when creating worktrees",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nThe first prompt in an isolated worktree waits for Git before the agent can start. On my machine, three first turns spent 39–41 seconds preparing the working directory. In each case, the first 30 seconds of what the UI called “checking out files” were actually a failed remote fetch.\n\n### What changes\n\n- Give the best-effort branch refresh from #338104 a **5-second timeout** instead of the default 30 seconds. Show “fetching remote branch” while it runs. A failed or timed-out refresh still logs a warning and proceeds with the cached remote-tracking ref. This can mean an older starting revision on slow connections. Required PR fetches are unchanged. Related to the freshness concern in #341338, not a fix for it.\n- When every `git.worktreeIncludeFiles` pattern is a simple rooted literal, restrict Git’s source scans to those paths. Git still evaluates both ignore rules and include patterns. Never recursively copy an ancestor whose other children were outside the scan. Unanchored names, globs, negations and other complex patterns keep the original scan.\n- Anchor this repo’s `product.overrides.json` include at the root, where the product reads it. Nested files with that name are no longer requested by this workspace.\n\n### Local measurements\n\nI ran the compiled include discovery code three times per configuration on the same populated VS Code checkout. The previous workspace patterns took 4,179 / 2,905 / 2,277 ms. The rooted patterns took 53 / 45 / 53 ms. All six runs selected the same single file. This measures discovery only, not end-to-end latency. The fetch timeout is a separate change.\n\n### How to test\n\n1. Start a worktree session from a remote-tracking branch with a cached ref. Verify that a reachable remote updates the base. With an unresponsive remote, check that the fetch phase times out after about five seconds, logs a warning and advances to checkout.\n2. With the repo’s workspace settings, verify the ignored Electron declaration and root product override are copied when present, but unrelated ignored siblings are not. Try an unanchored `.env` pattern to verify nested matches still work.\n\n### Validation\n\n- `pnpm run compile-client` — passed.\n- `pnpm run test-node --run src/vs/platform/agentHost/test/node/shared/worktreeIsolation.test.ts --run src/vs/platform/agentHost/test/node/agentHostGitService.integrationTest.ts --grep 'WorktreeIsolation|copyWorktreeIncludeFiles|fetch bounds|fetch updates|symlinkWorktreeFolders'` — 124 passed, including real Git and an unresponsive loopback remote with shortened test timeouts.\n- `pnpm run oxlint src/vs/platform/agentHost/node/agentHostGitService.ts src/vs/platform/agentHost/node/shared/worktreeIsolation.ts src/vs/platform/agentHost/test/node/shared/worktreeIsolation.test.ts src/vs/platform/agentHost/test/node/agentHostGitService.integrationTest.ts` — passed.\n- Not run: live Agents Window walkthrough or cross-platform CI. This PR does not change window startup, SDK initialization or progress telemetry.\n\n\u003csub\u003e🤖 Authored with GitHub Copilot on behalf of @alexdima.\u003c/sub\u003e\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354254",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "alexdima",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "d54f924b62baca308cd358c6b4618a790d44b34b",
+    "HeadRef": "agents/agents-window-performance-issue",
+    "HeadSHA": "05a7f543f3bb99a4df05d86fb73a296724a0da6e",
+    "CreatedAt": "2026-12-18T15:04:50Z",
+    "UpdatedAt": "2026-12-18T23:20:16Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-ECE1993EBAE7",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/agentHostGitService.ts",
+      "Side": "RIGHT",
+      "Line": 572,
+      "Severity": "medium",
+      "Confidence": 0.96,
+      "ConfidenceRationale": "The new per-entry call, helper's serial lstat loop, unchanged glob fallback/grouping, existing-parent trigger, limiter, and first-send await are explicit in code. The extra call count is established statically; wall-clock magnitude depends on filesystem speed and file count.",
+      "PerformanceCategory": "io",
+      "MechanismFamily": "repeated-work",
+      "PerformanceResource": "Repeated asynchronous filesystem lstat operations on shared destination ancestors",
+      "PerformanceScaling": "For N non-collapsed included files with D existing parent components, the new check adds N×D lstat calls, even when the files share only a few distinct parent directories. Copy entries remain limited to 15 concurrent tasks, with each task awaiting its parent checks serially.",
+      "PerformanceOutcome": "Redundant filesystem operations extend the copy-stage critical path and delay the first agent turn, especially on slow filesystems and large generated-file sets.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "For each non-collapsed entry, the copy loop checked the destination itself and then created its parent/copied the file. It did not walk and lstat every destination ancestor for every file.",
+      "ChangedBehavior": "Every copy entry now independently calls assertWorktreeTargetParents before the destination check. That helper walks from the worktree root and awaits lstat for each existing parent component without sharing results or in-flight checks between siblings.",
+      "CausalDiffEvidence": "RIGHT line 572 inserts await assertWorktreeTargetParents(worktree.fsPath, relativePath) inside the existing per-entry limiter callback. This executes for all include patterns, including the unscoped glob path whose discovery and entry grouping did not change.",
+      "Title": "Coalesce parent validation within each include-copy operation",
+      "Impact": "A first send in a repository with thousands of ignored declarations under tracked directories now issues thousands of repeated checks of the same existing parents before those files can finish copying. For example, sibling files under packages/app/src/generated each recheck all four parent components; the 15-entry limiter bounds concurrency but does not remove this added work.",
+      "Evidence": "worktreeSymlink.ts:39-63 performs one awaited fs.lstat per parent path segment and stops early only on a missing parent. copyWorktreeIncludeFiles:565-572 uses Limiter(15) but has no operation-local validation cache or coalescing. A pattern such as '*.d.ts' keeps the unscoped discovery path; generated declarations in directories that also contain tracked files cannot be collapsed by resolveWorktreeIncludeEntries. Their destination parents already exist after checkout, so every entry repeats the full walk. worktreeIsolation.ts:1675-1678 awaits copying before materialization completes; agentService.ts:2369 awaits resolveOnFirstSend.",
+      "Recommendation": "Preserve the symlink protection, but share ancestor-validation promises/results by destination prefix within this one copy operation, or validate shared parents as a grouped directory step before copying their children. Keep validation state operation-local and handle newly created parents consistently; do not remove the checks or introduce a persistent filesystem cache."
+    },
+    {
+      "ID": "PERF-7DC5E5C8B1DC",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/agentHostGitService.ts",
+      "Side": "RIGHT",
+      "Line": 1405,
+      "Severity": "medium",
+      "Confidence": 0.93,
+      "ConfidenceRationale": "The changed filter, prefix-set lookup, absence of replacement grouping, per-entry copy work, and awaited first-send path are directly traced. The trigger requires a nested literal directory beneath a wholly ignored ancestor; Git's ancestor output is acknowledged by the changed code. Duration and prevalence are not measured.",
+      "PerformanceCategory": "io",
+      "MechanismFamily": "boundary-fanout",
+      "PerformanceResource": "Per-entry lstat/mkdir calls, native copy invocations, and queued promises",
+      "PerformanceScaling": "For an ignored ancestor containing only a selected nested directory with N files, copy-stage entry count grows from one collapsed directory to N files; the unchanged limiter runs at most 15 entries concurrently.",
+      "PerformanceOutcome": "Additional filesystem preparation and O(N) queued task allocations delay first-send worktree preparation and increase memory/GC pressure.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "An unscoped --directory scan could report vendor/; when its only files were beneath the included vendor/node_modules directory, every ignored file matched, so resolveWorktreeIncludeEntries collapsed vendor/ into one recursive copy entry.",
+      "ChangedBehavior": "The scoped scan can still report vendor/, but the new filter rejects it because it is above vendor/node_modules/. No replacement entry for the selected subtree is generated, so every matched file becomes a separate copy task.",
+      "CausalDiffEvidence": "RIGHT line 1405 filters Git's whole-directory entries against scope.rootFolders. Previously all slash-terminated directoryOutput entries were eligible for collapse. With include ['vendor/node_modules'] and ignore vendor/, a reported vendor/ is now rejected even when its only content is the selected subtree.",
+      "Title": "Preserve batching for selected subdirectories of ignored roots",
+      "Impact": "Creating an isolated session that includes a large nested dependency/generated tree, such as vendor/node_modules under a wholly ignored vendor directory containing only that subtree, replaces one copy-stage operation with thousands of separately prepared copies before the agent can start. Source file copying itself remains O(N) in both versions; the regression is the extra per-entry preparation and queued objects.",
+      "Evidence": "_getWorktreeIncludePaths explicitly notes that scoped --directory can report an ancestor (1403). scope.rootFolders contains vendor/node_modules/, so findContainingDirectory('vendor/', scope.rootFolders) returns undefined. resolveWorktreeIncludeEntries (2243-2316) only collapses entries in wholeDirectories; toWorktreeIncludeEntries (2109-2139) consequently emits N file entries. copyWorktreeIncludeFiles (569-592) allocates a limiter task for each entry and performs parent checks, target lstat, mkdir, and copyFile. _completeWorktreeCreation (1675-1678) awaits the entire copy stage before returning the working directory.",
+      "Recommendation": "Keep rejecting unscanned ancestors, but derive a collapsed entry for the explicitly selected directory beneath a wholly ignored ancestor when all its enumerated files pass the existing include, exclusion, and destination-collision checks. Copy that selected directory recursively rather than its ancestor."
+    }
+  ],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/agentHostGitService.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 1388,
+      "BasePath": "src/vs/platform/agentHost/node/agentHostGitService.ts",
+      "BaseLine": 1383,
+      "IntroducingPath": "src/vs/platform/agentHost/node/agentHostGitService.ts",
+      "IntroducingCommit": "b8e56a1ea0ee65f67c58a30c61301a635690a9a2",
+      "MechanismFamily": "eager-work",
+      "PerformanceCategory": "io",
+      "Mechanism": "Include-file discovery launched three unscoped source Git scans, traversing and buffering unrelated ignored/untracked trees even when all requested paths were rooted literals.",
+      "Symptom": "First-send worktree preparation awaited whole-repository source discovery for a small set of literal include files; CPU, filesystem traversal, and captured output grew with unrelated repository content.",
+      "FixedBehavior": "For safe rooted literals within the argument-size limit, the three source scans now receive matching literal pathspecs; this repository's settings also anchor product.overrides.json so its two literal includes use the restricted path. Complex patterns retain the previous scans.",
+      "Evidence": "Base line 1383 called _runGit(repositoryRoot, baseArgs, { timeout: 60_000 }) without pathspecs; adjacent source directory/include scans were likewise unscoped. Head lines 1383-1390 obtain getWorktreeIncludeScope and append pathspecs to all three source scans while leaving the fourth worktree tracked-file scan unchanged. getWorktreeIncludeScope:2154-2178 conservatively rejects complex, invalid, or oversized inputs. The new integration test:2999-3027 asserts no unbounded source scans and correct selective copying. _completeWorktreeCreation:1675-1678 and resolveOnFirstSend make discovery blocking first-turn work. The fixed mechanism is traversal of unrelated paths, not an increased/decreased subprocess count.",
+      "Confidence": 0.96
+    },
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 1378,
+      "BasePath": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts",
+      "BaseLine": 1379,
+      "IntroducingPath": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts",
+      "IntroducingCommit": "ca623b712829596bd90362ff896069d335ee938a",
+      "MechanismFamily": "eager-work",
+      "PerformanceCategory": "latency",
+      "Mechanism": "A best-effort remote fetch was awaited inside the repository-keyed worktree-creation queue with the default 30-second Git timeout, even though a cached remote-tracking ref was usable.",
+      "Symptom": "An unresponsive remote blocked the first agent turn and subsequent same-repository worktree creation until the default fetch timeout and process termination completed.",
+      "FixedBehavior": "The same best-effort fetch now has a 5-second timeout and retains the warning-and-cached-ref fallback, reducing the budget of the blocking network operation without adding retries or parallel fetches.",
+      "Evidence": "Base line 1379 awaited _gitService.fetch(repositoryRoot, branch) before addWorktree. Head line 1378 supplies { timeout: 5_000 }. AgentHostGitService.fetch:974-977 forwards timeout to _runGit; _spawnGit:1970-1975 otherwise selects the 30_000ms default and its timer kills the process tree. WorktreeIsolation.resolveWorkingDirectory queues this work by repository at 1355; resolveOnFirstSend and AgentService._resolveWorktreeBeforeSend await it. The real-Git unresponsive-remote test at integrationTest.ts:2409-2437 establishes default/override timeout behavior, and the modified WorktreeIsolation test asserts the 5_000ms override and continuation after failure.",
+      "Confidence": 0.98
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "repeated-work",
+      "eager-work",
+      "serialization-allocation",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "First send creates an isolated worktree from a local or cached remote-tracking branch",
+        "CriticalPath": "AgentService._resolveWorktreeBeforeSend awaits resolveOnFirstSend; repository resolution, branch naming, optional remote fetch, checkout, include setup, and metadata persistence must finish before the turn can proceed.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:974 fetch; node/shared/worktreeIsolation.ts:1378",
+            "Operation": "Run git fetch for the selected remote branch, crossing the network and updating its local tracking ref.",
+            "Cardinality": "One fetch per newly created worktree whose selected branch is a RemoteHead; zero for local branches. Multiple same-repository sessions still each fetch serially rather than sharing one request.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same single fetch occupied the same queue, with the default 30-second budget. The diff reduces its budget to five seconds and preserves cached-ref fallback.",
+            "CriticalPathEffect": "Awaited inside the repository-keyed creation queue; an unresponsive remote delays checkout and following same-repository creation requests."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:addWorktree, getBranch, getRepositoryRoot; node/shared/worktreeIsolation.ts:1355-1415",
+            "Operation": "Resolve repository/refs, check branch-name collisions, and run git worktree add.",
+            "Cardinality": "Repository/ref probes and one checkout per new worktree; existing LFS-related checkout retry remains unchanged. Branch naming checks sequential candidates up to the existing bound of 100.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same probes, checkout call count, checkout timeout, and queue placement.",
+            "CriticalPathEffect": "Required before the working directory is returned; checkout remains behind the optional fetch."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/platform/agentHost/node/shared/agentBranchNameGenerator.ts:58-65; copilotUtilityModelService.ts:100-149",
+            "Operation": "Optionally request one utility-model completion through the selected provider to name the branch.",
+            "Cardinality": "One completion request when prompt and token exist, otherwise local naming. Utility telemetry resolves account context asynchronously.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical optional provider request and ordering; unrelated to the new fetch timeout.",
+            "CriticalPathEffect": "Branch-name completion is awaited before fetch/checkout; telemetry completion is not awaited by the naming result."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts:1689-1694,2435-2479; node/agentHostSessionStateStore.ts:352,1148,1251",
+            "Operation": "Persist worktree metadata through central session state and immediate legacy mirrors, or the detached record database.",
+            "Cardinality": "One bounded worktree-metadata batch per completed creation, with existing mirror writes grouped by resource; no per-included-file database writes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same metadata fields and persistence placement; the new progress phase does not increase database cardinality.",
+            "CriticalPathEffect": "Awaited after include setup before returning the working directory."
+          }
+        ],
+        "ScalingInput": "Number of new sessions sharing a repository, repository checkout size, branch-name collisions, remote responsiveness, and configured include-file set.",
+        "EffectiveConcurrency": "Lifecycle serialized per session; branch generation/fetch/checkout serialized per repository. Independent repositories can create worktrees concurrently. Include completion runs after the repository creation queue releases.",
+        "CacheBehavior": "A cached remote-tracking ref remains usable after fetch failure. Materialized worktrees are reused on same-process reentry, so a successful repeat does not fetch or copy again. Repository root caches remain bounded and unchanged. Fetches are not newly cached or coalesced.",
+        "MechanismConfidence": "High: awaited host call path, repository queue, timeout forwarding, and process-tree termination are explicit; existing real-Git tests cover default and overridden fetch budgets.",
+        "MagnitudeUncertainty": "Remote behavior, checkout size, optional provider initialization, and timeout termination overhead vary; no live timing was performed.",
+        "Verdict": "The fetch change fixes a concrete latency regression rather than introducing one. Progress adds a constant phase notification. Copy-stage regressions are analyzed separately."
+      },
+      {
+        "Scenario": "Copy a small set of rooted literal include files, including this workspace's Electron declaration and root product override",
+        "CriticalPath": "_completeWorktreeCreation awaits include discovery, all scheduled copies, temporary-directory cleanup, and metadata persistence before materialization returns.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:1382-1391",
+            "Operation": "Three source git ls-files scans for ignored files, directory grouping, and include-pattern matches, plus one worktree tracked-file scan.",
+            "Cardinality": "Exactly four concurrent Git commands per nonempty sanitized include configuration. All-rooted safe literals restrict the three source scans; the fourth still enumerates the worktree index.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same four commands ran concurrently; the three source scans were unscoped. The settings change makes both workspace patterns eligible for scoping.",
+            "CriticalPathEffect": "All four results are awaited together before copying can begin."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:1358-1363,1409-1411,569-592; node/worktreeSymlink.ts:39-63",
+            "Operation": "Create/write/delete the temporary pattern file and check/create/copy selected destinations.",
+            "Cardinality": "One temporary directory and pattern write/cleanup per discovery. Typically at most two selected file entries for this workspace; the nested declaration now incurs parent lstat checks, while the root override has no parent walk.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Temporary operations and copy operations already existed. Per-entry ancestor checks are new, but their cardinality is small in this particular workflow.",
+            "CriticalPathEffect": "Temporary setup precedes scanning; copying and cleanup are awaited."
+          }
+        ],
+        "ScalingInput": "Whole repository ignored-tree size before the change; selected literal paths and their contents after it; worktree tracked-file count remains unchanged.",
+        "EffectiveConcurrency": "Four Git commands in parallel, then at most 15 copy entries concurrently. Parent components for one entry are checked serially.",
+        "CacheBehavior": "Discovery has no result cache: each new worktree repeats four commands. OS caches can warm, but do not change command count. Missing includes produce no copies; sanitized-empty configurations avoid discovery.",
+        "MechanismConfidence": "High: pathspec construction, conservative fallback, workspace pattern change, unchanged fourth command, and selective-copy integration assertions are visible.",
+        "MagnitudeUncertainty": "Actual repository and disk-cache size determine the gain; the PR's measurements were not independently reproduced.",
+        "Verdict": "Source scanning is bounded without adding subprocesses. No separate reportable regression for the normal two-file workspace configuration; the scan improvement was recorded as a regression fix."
+      },
+      {
+        "Scenario": "Copy a large literal nested directory beneath a wholly ignored ancestor",
+        "CriticalPath": "The first turn waits for _getWorktreeIncludePaths and Promise.allSettled of every effective copy entry before include setup completes.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:1388-1405",
+            "Operation": "Scoped source scans can report a wholly ignored ancestor, which is then filtered out of directory-collapse candidates.",
+            "Cardinality": "Four Git commands, unchanged. With ignore vendor/ and include vendor/node_modules, all N selected files are enumerated, but a vendor/ directory entry is rejected because it is above the selected root.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same scans were unscoped and could retain vendor/ as a collapse candidate. If every file in vendor was in the selected subtree, it collapsed into one copy entry.",
+            "CriticalPathEffect": "Filtering determines how many copy tasks the next stage must prepare."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:569-592,2109-2139,2243-2316",
+            "Operation": "Validate parents, lstat each target, mkdir its parent, and invoke native copying for every emitted entry.",
+            "Cardinality": "One collapsed copy-stage entry before versus N individually queued file entries after for the stated input. Underlying copying still processes N files in either version; extra preparation calls and task objects now scale with N.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The manager prepared one recursive directory copy rather than N independently prepared file copies.",
+            "CriticalPathEffect": "All entries must settle before the working directory becomes ready; extra task allocations also increase GC/memory pressure."
+          }
+        ],
+        "ScalingInput": "N files in an explicitly selected nested dependency/generated tree when its wholly ignored ancestor has no other files and no destination collisions or excluded symlink folders.",
+        "EffectiveConcurrency": "Four scans in parallel; subsequent file entries run through the unchanged 15-entry limiter. All N queued tasks are allocated eagerly despite that concurrency cap.",
+        "CacheBehavior": "No discovery or copy-stage grouping cache. OS warmth does not restore the removed collapsed entry. Same-session materialized reuse avoids this path, but every new worktree repeats it.",
+        "MechanismConfidence": "High: changed prefix filter, documented Git ancestor reporting, absence of subtree replacement grouping, effective entry emission, and awaited copy loop are traced.",
+        "MagnitudeUncertainty": "How commonly users select this particular directory layout and the native copier's throughput are uncertain. The manager-level one-to-N preparation and allocation increase is statically established.",
+        "Verdict": "Reported lost batching at RIGHT line 1405. Rejecting unscanned ancestors is intentional and should remain; collapsing the selected safe subtree preserves that behavior without the fan-out."
+      },
+      {
+        "Scenario": "Copy thousands of glob-selected ignored files in partially tracked directories",
+        "CriticalPath": "Include copying remains mandatory awaited first-send preparation; each copy task must finish all ancestor checks before its target check and copy.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:1382-1391,2154-2178",
+            "Operation": "Fallback to the original unscoped include scans for patterns such as *.d.ts.",
+            "Cardinality": "The same four concurrent commands, with unchanged source traversal and file grouping for this glob scenario.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical unscoped scans and non-collapsed selected files.",
+            "CriticalPathEffect": "Discovery still precedes all copies, and does not offset the new copy-stage work in this scenario."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:572; node/worktreeSymlink.ts:39-63",
+            "Operation": "Walk and lstat every existing destination ancestor separately for every selected file.",
+            "Cardinality": "N×D newly added lstat calls for N non-collapsed files under D existing parent components, even when siblings share the same directories. A missing ancestor short-circuits that entry, but tracked directories already exist after checkout.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Only target lstat, mkdir, and copy were performed per entry; there was no complete per-file ancestor walk.",
+            "CriticalPathEffect": "Checks occupy each limiter task and extend the awaited copy phase."
+          }
+        ],
+        "ScalingInput": "Number of individually copied ignored declarations/generated files and depth of their shared tracked parent directories. Whole-directory grouping does not apply when the relevant directories contain tracked files.",
+        "EffectiveConcurrency": "At most 15 copy entries at once; D checks within each entry execute serially. The limiter bounds concurrency, not the total N×D repeated work.",
+        "CacheBehavior": "No operation-local validation cache or joining of in-flight parent checks. Warm OS metadata caches may reduce individual call latency but do not eliminate repeated asynchronous calls. Reuse of an already materialized session bypasses copying.",
+        "MechanismConfidence": "High: new per-entry helper call, serial lstat implementation, unchanged glob fallback, tracked-parent trigger, and first-send await are all directly visible.",
+        "MagnitudeUncertainty": "Wall-clock severity depends on N, directory depth, and filesystem speed, particularly remote or slow storage. No benchmark duration is claimed.",
+        "Verdict": "Reported repeated parent validation at RIGHT line 572. Preserve protection while coalescing shared-prefix validation within the current operation."
+      },
+      {
+        "Scenario": "Create a worktree with shared ignored-folder symlinks before include-file copying",
+        "CriticalPath": "_completeWorktreeCreation awaits symlink discovery/creation, then include copying with successfully symlinked folders excluded.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentHostGitService.ts:1419-1465 _getWorktreeSymlinkFolders",
+            "Operation": "Three source scans, then initialize a matcher repository and run two batched check-ignore commands when candidates exist.",
+            "Cardinality": "Three parallel scans; up to three additional commands for a nonempty candidate set. check-ignore consumes the entire candidate set once per source, not once per file.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same scan count, batching, matcher setup, and ordering.",
+            "CriticalPathEffect": "Symlink discovery finishes before creation and include copying."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/worktreeSymlink.ts:11-63; node/agentHostGitService.ts:616-621",
+            "Operation": "Resolve source/worktree real paths, validate destination parents, check target existence, mkdir, and create one symlink per deduplicated folder.",
+            "Cardinality": "Per selected folder after ancestor deduplication, not per ignored file. The renamed/exported parent helper performs the same walk for symlink creation as before.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same helper implementation already validated symlink destination parents; only its name/export and diagnostic wording changed here.",
+            "CriticalPathEffect": "All folder tasks settle before include copying begins."
+          }
+        ],
+        "ScalingInput": "Unique eligible folders after ancestor deduplication and candidate batches; copied files under successful symlinks are excluded from the subsequent copy stage.",
+        "EffectiveConcurrency": "Source scans parallel; batched ignore checks parallel after matcher initialization; at most 15 folder-creation tasks concurrently. Symlink setup and include copying are sequential stages.",
+        "CacheBehavior": "No new symlink cache. Existing targets are skipped; temporary matcher storage is cleaned in finally. New parent-validation work only affects the separate copy stage.",
+        "MechanismConfidence": "High: unchanged symlink call path and helper body, folder grouping, batched stdin, and completion ordering were inspected.",
+        "MagnitudeUncertainty": "Large symlink source scans remain potentially expensive but are pre-existing and not amplified by this diff.",
+        "Verdict": "No new symlink-stage performance regression. The helper export does not introduce a new parent walk on this existing path."
+      },
+      {
+        "Scenario": "Create PR, detached, workspace-conversion, or all-folder worktrees",
+        "CriticalPath": "PR sessions await pull-request resolution and required fetches before checkout. Detached creation and workspace conversion await the same ordinary creation/include path. All-folder first send finishes the primary worktree and then creates additional unique-checkout worktrees before launching the turn.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts:1426-1496 _resolvePullRequestWorkingDirectory",
+            "Operation": "Resolve pull-request metadata and fetch its head/base branches through Git.",
+            "Cardinality": "One resolver call and two sequential branch fetches per new PR worktree; both fetches keep their existing 60-second budgets.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same resolver/fetch count, budgets, and repository queue. The new five-second branch refresh is only on the ordinary worktree path.",
+            "CriticalPathEffect": "PR resolution/head fetch are required before checkout; base fetch remains best effort but awaited."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:2148-2217,14445-14466; node/shared/worktreeIsolation.ts:createDetachedWorktree",
+            "Operation": "Probe additional folders and create worktrees using the shared resolver.",
+            "Cardinality": "Folder-root probes run for additional folders; creation is once per distinct checkout after grouping and reuse of already created roots, not once per folder. Each new ordinary worktree gets at most one remote refresh and four include scans if configured.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same checkout grouping, sequential creation, and inherited include configuration. The timeout decreases per ordinary remote refresh; copy-stage regressions repeat per unique new worktree.",
+            "CriticalPathEffect": "Additional worktrees are created one at a time after primary creation; their include setup must finish for each creation to return."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts:777-804,2435-2479; node/agentService.ts:14445-14479",
+            "Operation": "Persist detached owner metadata and additional-worktree records; claim the detached handle after recording it.",
+            "Cardinality": "Bounded metadata operations per detached or additional worktree and one additional-worktree record update per unique checkout. Session-state writes remain serialized per session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same detached records, metadata batching, claim ordering, and database lifecycle.",
+            "CriticalPathEffect": "Creation/registration persistence is awaited before returning or proceeding to the next additional worktree."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/shared/worktreeIsolation.ts:1657-1694; node/chatContributions/sessionWorkspaceConversion/sessionWorkspaceConversionService.ts:1266-1294",
+            "Operation": "Run the common symlink/include copy completion stage for all these creation entry points.",
+            "Cardinality": "Per newly created worktree, with copies grouped as described in the literal/glob scenarios; not multiplied by duplicate folders in the same checkout.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The stage already existed, but this diff adds per-entry ancestor walks and can remove nested-directory batching.",
+            "CriticalPathEffect": "Conversion/detached responses and subsequent all-folder creation wait for copying."
+          }
+        ],
+        "ScalingInput": "Distinct repositories/checkouts rather than raw folder count, selected include files per worktree, and number of newly created detached/conversion/PR worktrees.",
+        "EffectiveConcurrency": "Additional root probes limited to five; all-folder worktree creation is sequential after primary creation. Independent sessions/repositories retain their existing concurrency; each include stage uses four parallel Git scans and a 15-entry copy limiter.",
+        "CacheBehavior": "Existing materialized worktrees are reused. All-folder creation groups checkout roots and maps already created roots; no new fetch or include-result cache. Detached handles are separate creations, not shared same-session cache entries.",
+        "MechanismConfidence": "High: detached/conversion callers and sequential unique-checkout grouping were inspected. The shared copy-stage effects are the same mechanisms already submitted, not independent additional findings.",
+        "MagnitudeUncertainty": "Prevalence of large include sets across several unique repositories is uncertain. Existing provider/resolver latency and persistence volume were not profiled.",
+        "Verdict": "No new fetch burst or per-folder fan-out. The two submitted copy-stage findings also affect these entry points; PR-required network work is unchanged."
+      }
+    ],
+    "Summary": "Completed the distinct performance-review pass over all six changed files and every diff page against d54f924b62baca308cd358c6b4618a790d44b34b. Submitted two independent, diff-introduced copy-stage findings: lost safe nested-directory batching and repeated shared-parent filesystem validation. Recorded two proven regression fixes with base-line blame provenance: shorter best-effort remote-fetch blocking and scoped source include discovery. Checked critical-path callers, grouping, concurrency, cache/reuse, temporary cleanup, symlink setup, and metadata persistence. Static read-only analysis; no repository execution. The supporting guide tool returned a truncated preview, while learned-mechanism guidance and the loaded focus instructions were available."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-19T20:41:09.273232132Z",
+    "CompletedAt": "2026-12-19T20:46:39.078109182Z",
+    "WallClockMilliseconds": 329804,
+    "ModelCalls": 19,
+    "InputTokens": 1214807,
+    "OutputTokens": 13801,
+    "TotalTokens": 1228608,
+    "ReasoningTokens": 3774,
+    "CacheReadTokens": 1118681,
+    "CacheWriteTokens": 96069,
+    "APIDurationMilliseconds": 251190,
+    "ToolCalls": 77,
+    "NanoAIUnits": 49016460000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1118681,
+      "cache_write": 96069,
+      "input": 57,
+      "output": 13801
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
