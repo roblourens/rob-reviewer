@@ -1,0 +1,287 @@
+{
+  "PullRequest": {
+    "Number": 354337,
+    "Title": "Linux: preserve saved secrets when keyring decryption fails",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\nFixes #354336\n\nCanceling a Linux keyring unlock can make Electron report encryption as available but reject `decryptStringAsync` with a generic error. VS Code then deletes the saved entry as invalid. Unlocking the keyring on the next launch cannot restore it.\n\nThis marks Linux `safeStorage` decryption failures by error name across IPC. The read still logs the error and returns `undefined`, but keeps the encrypted entry for a later read. Parsing and buffer-construction failures retain the existing cleanup path, and explicit deletes and other platforms are unchanged.\n\nElectron does not reliably distinguish cancellation from corrupt ciphertext. A well-formed but permanently unreadable entry on Linux can therefore be retried until explicitly overwritten or deleted. The change keeps the asynchronous API and does not prompt again or fall back to weaker encryption.\n\n[Verification steps](https://github.com/microsoft/vscode/issues/354336#steps-to-reproduce-and-verify) · [Before/after Code OSS results](https://github.com/microsoft/vscode/issues/354336#issuecomment-7863027469)\n\nThe regression test failed before the fix and passed afterward. Client build, typecheck, targeted lint, commit hygiene and 45 focused Electron tests passed. The live Ubuntu test also confirmed that explicit deletion still works after recovery.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354337",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "4689225ffc257761d749d79f21ab11bc201f4a65",
+    "HeadRef": "fix/linux-keyring-cancel-354336",
+    "HeadSHA": "c358c6c76a7769945b42a178f10254ca28aa9635",
+    "CreatedAt": "2026-12-19T07:21:38Z",
+    "UpdatedAt": "2026-12-19T21:54:23Z",
+    "MergedAt": null,
+    "Labels": [
+      "linux",
+      "electron",
+      "secret-storage",
+      "keychain"
+    ]
+  },
+  "Findings": [
+    {
+      "ID": "PERF-CAB907A79022",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/secrets/common/secrets.ts",
+      "Side": "RIGHT",
+      "Line": 156,
+      "Severity": "low",
+      "Confidence": 0.93,
+      "ConfidenceRationale": "The retained-entry branch, absence of negative caching, automatic editor refresh triggers, awaited candidate reads, and uncached IPC/error path are directly traced. No extra keyring prompts or measured timings are assumed; failure duration and the number of configured OAuth servers affect magnitude, hence low severity.",
+      "PerformanceCategory": "ipc",
+      "MechanismFamily": "cache-lifecycle",
+      "PerformanceResource": "Renderer-to-main IPC round trips, ciphertext parsing and Buffer allocations, native decrypt attempts, and error-stack serialization/logging.",
+      "PerformanceScaling": "For S distinct stored OAuth client-secret keys that keep failing and R actual provider runs after editor debouncing, the new path performs S×R decrypt IPC calls rather than one failing decrypt per key followed by cached misses. Different keys run concurrently through Promise.all; repeated reads of the same key are serialized, not coalesced.",
+      "PerformanceOutcome": "Repeated awaited IPC increases CodeLens refresh latency and produces ongoing CPU/allocation and log-I/O overhead while the unreadable entries remain stored.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "After a decryption failure, get() removed the encrypted entry via storeImmediately. Subsequent reads of that key returned undefined from the storage cache without issuing another encryption IPC call.",
+      "ChangedBehavior": "The marked Linux failure returns undefined while retaining the ciphertext, without recording a temporary failed-read state. Every subsequent get of the unchanged entry therefore issues another decrypt request.",
+      "CausalDiffEvidence": "The new return at secrets.ts:156 bypasses removeValueFromStorage at line 162. encryptionMainService.ts:66-67 now marks every Linux Error from decryptStringAsync, including failures of permanently unreadable ciphertext, so those entries remain eligible for every later decrypt.",
+      "Title": "Back off failed decryptions of preserved secrets",
+      "Impact": "On Linux, editing or refocusing mcp.json with an OAuth client secret that remains unreadable after a canceled unlock, or is permanently unreadable, repeatedly sends failing main-process decrypt requests and logs their stacks. Each completed CodeLens refresh waits for those requests instead of taking the previous cached-missing path, adding avoidable refresh latency and main-process/logging load.",
+      "Evidence": "McpLanguageFeatures._provideCodeLenses awaits Promise.all of secretStorageService.get for OAuth candidates (mcpLanguageFeatures.ts:485-487). CodeLensController schedules that provider again on model edits and focus, with an adaptive debounce (codelensController.ts:170-196,200-236); cached lenses do not skip the provider. BaseSecretStorageService.get always decrypts a present persisted value (secrets.ts:144-148), and SequencerByKey queues rather than joins requests (async.ts:366-378). Native encryption is an uncached main-process proxy; each attempt parses JSON, allocates a Buffer, calls decryptStringAsync, logs the failure, and serializes its error stack over IPC (encryptionMainService.ts:46-70; ipc.ts:442-450,611-618).",
+      "Recommendation": "Keep the ciphertext, but bound automatic retries with a short-lived, bounded failure cooldown keyed by secret and encrypted value. Invalidate it on replacement/deletion or reinitialization and let it expire so later reads and a relaunch can still recover the secret."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "cache-lifecycle",
+      "repeated-work",
+      "boundary-fanout",
+      "serialization-allocation",
+      "cleanup-lifecycle",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Successful persisted-secret reads during authentication initialization and normal extension use",
+        "CriticalPath": "The requesting authentication or extension operation awaits the lazily shared storage-service initialization and, for a present persisted value, the encryption-service decrypt response. No newly synchronous work was added to rendering or startup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:initialize; src/vs/workbench/services/encryption/electron-browser/encryptionService.ts",
+            "Operation": "Check main-process encryption availability through the remote-service proxy.",
+            "Cardinality": "One call per lazy service initialization, shared by concurrent first reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical lazy availability check and promise sharing.",
+            "CriticalPathEffect": "First secret operations await it; warm operations do not repeat it."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:get/readEncryptedSecret; src/vs/platform/encryption/electron-main/encryptionMainService.ts:decrypt",
+            "Operation": "Send ciphertext to the main process and await asynchronous native decryption.",
+            "Cardinality": "One call per requested present secret, without extra calls from the new error marker on success.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical request count, JSON parsing, Buffer construction, and asynchronous decrypt call.",
+            "CriticalPathEffect": "The requesting secret consumer awaits the response."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/storage/common/storageIpc.ts:BaseStorageDatabaseClient.getItems; src/vs/base/parts/storage/node/storage.ts:SQLiteStorageDatabase",
+            "Operation": "Initialize storage from the main-process SQLite-backed storage and populate the window cache.",
+            "Cardinality": "One grouped item-list read per initialized storage scope; not one database read per secret.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical storage initialization and caching.",
+            "CriticalPathEffect": "Cold storage initialization is prerequisite infrastructure; subsequent secret reads use the Map."
+          }
+        ],
+        "ScalingInput": "One encryption-availability check per BaseSecretStorageService initialization; one decrypt request per actual read of a present secret. Extension requests are additionally queued by extension ID. SecretStorageMemento caches its whole reading until a storage change, so its warm entries() calls do not reread every secret.",
+        "EffectiveConcurrency": "Base reads serialize per secret key; mainThreadSecretState additionally serializes requests from the same extension. Different keys and extensions can progress independently. No new global limiter or concurrency change.",
+        "CacheBehavior": "Lazy initialization shares the availability promise. Storage.get reads the initialized storage Map, not the filesystem per key. BaseSecretStorageService has no positive plaintext cache, both before and after the PR. Successful callers with their own caches retain that behavior.",
+        "MechanismConfidence": "High confidence that the successful path preserves existing boundary counts and scheduling.",
+        "MagnitudeUncertainty": "Actual first-use decryption duration depends on Electron and the desktop keyring; no runtime measurements were made.",
+        "Verdict": "No regression on successful reads. The new parsing type and split try blocks do not add parsing, allocation, or boundary calls."
+      },
+      {
+        "Scenario": "Repeated MCP CodeLens refreshes while Linux OAuth client-secret ciphertext remains unreadable",
+        "CriticalPath": "After the editor's adaptive debounce, CodeLensController awaits all providers. McpLanguageFeatures awaits Promise.all of candidate secret reads before returning its entire lens list. Edits, editor focus, and observed MCP state changes trigger further actual provider runs. Provider cancellation does not pass through to these secret reads.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/mcp/browser/mcpLanguageFeatures.ts:485-487; src/vs/platform/secrets/common/secrets.ts:144-156",
+            "Operation": "Request another main-process decrypt of each still-present failing candidate.",
+            "Cardinality": "S×R requests instead of one failing decrypt per distinct key followed by cached misses; duplicate candidates for one key would serialize rather than join.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The boundary already existed on the first read, but deleting a failed entry prevented it from being crossed on later refreshes.",
+            "CriticalPathEffect": "Every completed MCP CodeLens provider run awaits its candidate responses before supplying lenses."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/platform/encryption/electron-main/encryptionMainService.ts:46-70",
+            "Operation": "Parse ciphertext JSON, allocate a Buffer, and invoke Electron safeStorage.decryptStringAsync again.",
+            "Cardinality": "One native attempt and associated parsing/allocation per repeated decrypt request. Internal OS-key caching is unknown, so no per-call D-Bus access or repeated unlock prompt is assumed.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One initial failed native attempt per key; later reads did not invoke native decryption.",
+            "CriticalPathEffect": "Each native failure must settle before its awaiting secret read returns."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:442-450,611-618",
+            "Operation": "Serialize the error message/name/stack and reconstruct an Error on the client.",
+            "Cardinality": "One error response per repeated failure, S×R in the distinct-key scenario.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Only the initial failure per key crossed this error-serialization path.",
+            "CriticalPathEffect": "Necessary response work for the awaited decrypt requests."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/encryption/electron-main/encryptionMainService.ts:69; src/vs/platform/secrets/common/secrets.ts:153; src/vs/platform/log/common/log.ts:456-464; src/vs/platform/log/node/spdlogLog.ts:SpdLogLogger",
+            "Operation": "Format and log repeated failure stacks, including main-process file logging.",
+            "Cardinality": "Both service layers log each failure; logging may buffer and files rotate, so this establishes ongoing log throughput, not unbounded disk retention or a synchronous disk flush per call.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Failure logging stopped for that entry after its initial failed read and removal.",
+            "CriticalPathEffect": "Formatting/enqueueing occurs during error handling; physical logging can be asynchronous."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:removeValueFromStorage; src/vs/platform/storage/common/storageIpc.ts:BaseStorageDatabaseClient.updateItems",
+            "Operation": "Remove an invalid secret and immediately notify storage peers.",
+            "Cardinality": "The PR removes the initial cleanup update for marked Linux failures. Previously there was one removal per failing key, potentially grouped with other pending storage updates.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Initial failure removed ciphertext and awaited the storage update; this one-time saving does not prevent the new repeated decrypts.",
+            "CriticalPathEffect": "The old first failing read awaited storage-update acknowledgement; the new first read avoids it."
+          }
+        ],
+        "ScalingInput": "S distinct configured OAuth server URL/client-ID pairs with stored ciphertext and persistent decryption failures, plausibly one to several OAuth servers, across R actual provider runs after editor debouncing. Total new attempts are S×R; this is not proportional to every unrelated stored secret.",
+        "EffectiveConcurrency": "Promise.all starts reads for different keys concurrently with no global limiter. Requests for the same key are serialized. R counts provider runs after coalescing by the adaptive editor scheduler, whose minimum debounce is 250 ms; it does not imply a decrypt on every keystroke.",
+        "CacheBehavior": "The parsed MCP section and rendered lenses are cached, but neither skips the secret reads on a provider refresh. Storage ciphertext stays in its Map. The new branch neither removes it nor negatively caches a failed decrypt. Before the PR, removal made subsequent reads cached misses. Same-key sequencing does not deduplicate pending reads.",
+        "MechanismConfidence": "High: changed-line retention, automatic refresh triggers, lack of failed-read caching, per-key sequencing, the awaited proxy call, and repeated error work are directly established.",
+        "MagnitudeUncertainty": "The number of OAuth servers, frequency of completed refreshes, native failure duration, and prevalence of persistent failures are unmeasured. The finding is low severity and does not claim extra unlock prompts.",
+        "Verdict": "Reported one low-severity cache-lifecycle regression. Retaining recoverable ciphertext is appropriate, but automatic repeated reads need bounded failure backoff rather than unlimited retries of unchanged failing entries."
+      },
+      {
+        "Scenario": "Recover a saved Linux secret after unlocking the keyring or relaunching",
+        "CriticalPath": "A later requested read awaits availability initialization if cold, then decrypts the retained ciphertext. It returns the recovered plaintext when native decryption succeeds.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:get; src/vs/platform/encryption/electron-main/encryptionMainService.ts:decrypt",
+            "Operation": "Decrypt the saved entry after the keyring becomes available.",
+            "Cardinality": "One decrypt per requested retained entry; one lazy availability check for a fresh service.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "After the earlier failure deleted ciphertext, the next launch found no entry and issued no decrypt for it. This PR intentionally enables that necessary recovery call.",
+            "CriticalPathEffect": "Required to obtain the previously saved plaintext."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/storage/common/storageIpc.ts:BaseStorageDatabaseClient.getItems",
+            "Operation": "Load application storage on a cold launch.",
+            "Cardinality": "Existing grouped load per storage scope; retained ciphertext adds only its existing entry payload, not a new per-secret query.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same initialization; the previous launch had removed the affected entry.",
+            "CriticalPathEffect": "Part of existing cold storage readiness."
+          }
+        ],
+        "ScalingInput": "The specifically requested retained keys; one attempt per later read, not an eager scan of saved secrets.",
+        "EffectiveConcurrency": "Lazy initialization is shared within each service instance and reads remain sequenced per key. Relaunch creates a fresh service and cold cache state.",
+        "CacheBehavior": "Ciphertext persists between reads and launches. No permanent negative cache is introduced, so recovery remains possible. The added test models a locked service returning undefined and another service subsequently reading the same stored value.",
+        "MechanismConfidence": "High confidence that recovery adds only requested necessary work, with no new eager scan or prompt path in the diff.",
+        "MagnitudeUncertainty": "OS keyring availability and unlock duration are external. No measurements or external linked PR results were treated as evidence.",
+        "Verdict": "No separate regression: the later successful decrypt is the intended recovery behavior. Any proposed cooldown for the reported repeated-failure case must expire and preserve this scenario."
+      },
+      {
+        "Scenario": "Malformed ciphertext, non-Linux decryption failures, and browser/in-memory reads",
+        "CriticalPath": "Malformed serialized values fail during parsing or Buffer construction and still enter invalid-secret cleanup. Non-Linux native failures retain their old cleanup behavior. In-memory/browser base reads bypass native encryption entirely.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/encryption/electron-main/encryptionMainService.ts:decrypt; src/vs/platform/secrets/common/secrets.ts:162",
+            "Operation": "Return a parsing/native error and submit the invalid-entry removal through storage updateItems.",
+            "Cardinality": "One failed read and initial removal per key; subsequent cached misses avoid native decrypt. Cleanup updates can carry the target marker and other pending changes together.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical failure cleanup and boundary count.",
+            "CriticalPathEffect": "The failing secret read awaits the encryption response and removal acknowledgement, as before."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/storage/electron-main/storageIpc.ts:updateItems; src/vs/platform/storage/electron-main/storageMain.ts:BaseStorageMain.delete; src/vs/base/parts/storage/node/storage.ts:SQLiteStorageDatabase.updateItems",
+            "Operation": "Persist queued storage deletions in existing batched SQLite transactions.",
+            "Cardinality": "Grouped pending insert/delete sets; no new transaction per unrelated secret.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same deferred persistence and transaction batching.",
+            "CriticalPathEffect": "Main-process updateItems updates storage state and notifies peers; physical persistence is scheduled by existing storage flush logic and is not newly moved onto the read path."
+          }
+        ],
+        "ScalingInput": "One failed decrypt per invalid persisted key followed by cached misses; cleanup can include other pending writes in one grouped storage update. In-memory reads are ordinary key lookups.",
+        "EffectiveConcurrency": "Existing per-key sequencers and storage batching remain unchanged. Main-process persistence of a removal is deferred/batched independently of the renderer acknowledgement.",
+        "CacheBehavior": "Malformed and non-Linux failed entries are still removed. The split parsing catch does not apply the Linux marker. BrowserSecretStorageService uses in-memory storage or its existing embedder provider, unchanged by this PR.",
+        "MechanismConfidence": "High confidence from changed catch boundaries, platform gate, unchanged cleanup calls, and browser service ownership.",
+        "MagnitudeUncertainty": "No measured cleanup or database timings; no changed cost mechanism was found in these paths.",
+        "Verdict": "No regression. No new synchronous UI work, eager allocation, listener leak, or unbounded retained-object graph is established."
+      },
+      {
+        "Scenario": "Explicitly overwrite or delete a secret after a Linux decryption failure",
+        "CriticalPath": "set queues encryption followed by storeImmediately; delete queues removeValueFromStorage. These operations await their existing storage-update acknowledgement.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:set/writeEncryptedSecret; src/vs/platform/encryption/electron-main/encryptionMainService.ts:encrypt",
+            "Operation": "Encrypt a newly supplied plaintext in the main process.",
+            "Cardinality": "One encryption request per persisted set, zero for an explicit delete.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical operation and ordering.",
+            "CriticalPathEffect": "set must finish encryption before writing the resulting ciphertext."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/secrets/common/secrets.ts:setValueInStorage/removeValueFromStorage; src/vs/platform/storage/common/storageIpc.ts:updateItems",
+            "Operation": "Write or delete storage values and notify other windows immediately.",
+            "Cardinality": "One immediate flush request per queued set/delete, with pending storage mutations grouped into its payload.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical explicit update/delete boundary and cache mutation.",
+            "CriticalPathEffect": "The explicit operation awaits acknowledgement; existing later SQLite persistence is unchanged."
+          }
+        ],
+        "ScalingInput": "One operation per explicitly modified key; no retry loop or whole-secret-store traversal is introduced.",
+        "EffectiveConcurrency": "Per-key ordering is unchanged, including ordering behind a running get. Different keys remain independent. NativeSecretStorageService's existing set notification behavior is unchanged.",
+        "CacheBehavior": "The existing storage Map is replaced or cleared. Retention applies only while the owner leaves the saved entry intact; explicit cleanup is not disabled. Pending sequencer entries are removed on settlement.",
+        "MechanismConfidence": "High confidence from unchanged set/delete code and sequencer cleanup implementation.",
+        "MagnitudeUncertainty": "Frequency of explicit modifications is user-driven; no performance cost is added by the diff.",
+        "Verdict": "No additional regression or cleanup-lifecycle leak."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all four changed files and all diff pages against base 4689225ffc257761d749d79f21ab11bc201f4a65. Submitted one low-severity, high-confidence finding for repeated failed decrypt IPC on automatic MCP CodeLens refreshes; accounted for existing editor debounce, per-key serialization, caller caching, and removal of the one-time cleanup write. Successful reads, recovery, other failure classes, browser/in-memory behavior, and explicit modifications preserve their existing scheduling or add only necessary recovery work. No changed subprocess or network calls were found on the traced paths. This was static read-only analysis with no timing claims. The removed erroneous deletion is a correctness fix, not a proven historical performance-regression fix, so no blame/provenance signal was submitted."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-20T02:01:33.886880964Z",
+    "CompletedAt": "2026-12-20T02:05:00.720221918Z",
+    "WallClockMilliseconds": 206833,
+    "ModelCalls": 12,
+    "InputTokens": 508368,
+    "OutputTokens": 9138,
+    "TotalTokens": 517506,
+    "ReasoningTokens": 3009,
+    "CacheReadTokens": 437220,
+    "CacheWriteTokens": 71112,
+    "APIDurationMilliseconds": 176976,
+    "ToolCalls": 55,
+    "NanoAIUnits": 31295400000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 437220,
+      "cache_write": 71112,
+      "input": 36,
+      "output": 9138
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
