@@ -1,0 +1,302 @@
+{
+  "PullRequest": {
+    "Number": 354416,
+    "Title": "CLI: remove the redundant pin-project dependency on Windows",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\r\n* Read our Pull Request guidelines:\r\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\r\n* Associate an issue with the Pull Request.\r\n* Ensure that the code is up-to-date with the `main` branch.\r\n* Include a description of the proposed changes and how to test them.\r\n--\u003e\n\nThe Windows CLI used `pin-project` only to forward I/O on `AsyncPipe`. Both Tokio named pipe variants implement `Unpin`, so `Pin::get_mut` and `Pin::new` can do that safely without the macro. This removes `pin-project` and `pin-project-internal` from the CLI lockfile. No other package versions or dependency edges change.\n\n### Validation\n\nFrom `cli`:\n\n- `rustfmt --edition 2021 --check src\\async_pipe.rs` passed.\n- `cargo tree --locked --target \u003ctarget\u003e --prefix none` passed for `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Neither removed crate is present.\n- `cargo build --locked --offline -p tokio -p uuid -p cfg-if -p tokio-tungstenite` passed. Four standalone checks against the actual Windows pipe module passed: `Unpin` bounds, bidirectional and vectored I/O across repeated connections, split streams, and a WebSocket upgrade over a real named pipe.\n- `cargo test --offline --locked --lib connect_ws_over_socket_completes_handshake_over_a_real_socket` was blocked before test execution because the Windows build could not find OpenSSL development files. Run this test on Windows with OpenSSL configured to verify the complete CLI path.",
+    "URL": "https://github.com/microsoft/vscode/pull/354416",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "281d13b6dbb0010824c5a15b782d9f71639e9008",
+    "HeadRef": "dmitrivMS/dependency-audit-dec20-30e8",
+    "HeadSHA": "98c62959908f3c5e8253dce50e7dd0b48baa9250",
+    "CreatedAt": "2026-12-20T16:08:38Z",
+    "UpdatedAt": "2026-12-20T20:52:13Z",
+    "MergedAt": null,
+    "Labels": [
+      "debt",
+      "engineering",
+      "dependencies"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "boundary-fanout",
+      "serialization-allocation",
+      "concurrency-burst",
+      "cleanup-lifecycle",
+      "cache-lifecycle",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Windows CLI singleton startup, attachment, status/control RPCs, and port-forwarding updates",
+        "CriticalPath": "Opening/locking the singleton file and either publishing a listener or reading the existing endpoint precedes connection. Each RPC must complete JSON serialization, pipe writes, peer processing, and buffered reads before returning. The diff changes only reference projection inside the individual pipe poll methods.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "cli/src/singleton.rs:acquire_singleton, connect_as_client, start_singleton_server, connect_as_client_with_file",
+            "Operation": "Open and lock the singleton file, publish/read MessagePack endpoint metadata, seek and retry reads.",
+            "Cardinality": "One open per attachment/start attempt, one metadata publication per server start; retry loops only on existing failure/race paths.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical file operations, metadata serialization, and retry limits.",
+            "CriticalPathEffect": "Required before discovering or publishing the endpoint."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/async_pipe.rs:get_socket_rw_stream, AsyncPipeListener::accept, AsyncRead/AsyncWrite for AsyncPipe",
+            "Operation": "Open a named-pipe client, accept a connection and create its replacement server instance, then poll reads/writes/flush/shutdown.",
+            "Cardinality": "One successful client open per attachment and one replacement server instance per acceptance; I/O polls scale with bytes, readiness, and messages, with unchanged busy retries.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The projection macro selected the same variant and called the same underlying Tokio poll method once per wrapper invocation.",
+            "CriticalPathEffect": "Connection and response bytes must complete before RPC progress."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "cli/src/json_rpc.rs:JsonRpcSerializer and start_json_rpc",
+            "Operation": "Serialize outgoing JSON messages and decode buffered newline-delimited messages.",
+            "Cardinality": "Existing serialization per outgoing message and deserialization per received message, independent of the changed projection.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same buffers, payloads, serialization routines, and write scheduling.",
+            "CriticalPathEffect": "Required to emit and process each RPC."
+          }
+        ],
+        "ScalingInput": "One lock file per singleton and one pipe per attached client; RPC payload bytes and message count determine subsequent polling. Port collections remain inside existing set-ports messages, not new per-port pipe connections.",
+        "EffectiveConcurrency": "A listener accepts connections sequentially and callers spawn independent per-client RPC tasks. start_json_rpc serializes writes within each connection and uses its existing eight-entry response channel; Windows split halves retain the same Tokio shared-stream synchronization.",
+        "CacheBehavior": "An existing singleton reuses its server process and advertised endpoint but each client opens its own pipe. Lock-file parsing retries, connection retries, and the 100 ms Windows busy-pipe retry are unchanged. No cache or in-flight state is added or removed.",
+        "MechanismConfidence": "High confidence that dispatch cardinality is unchanged: each added get_mut/Pin::new arm borrows the existing field and directly invokes the exact poll method previously invoked by its projection arm, without allocation, copying, or additional polling.",
+        "MagnitudeUncertainty": "No Windows timing or throughput measurements; prevalence and payload size do not establish a changed mechanism.",
+        "Verdict": "No reportable regression: connection setup, retries, split synchronization, JSON work, and task scheduling are unchanged."
+      },
+      {
+        "Scenario": "Tunnel server bridge, filesystem-stream forwarding, and agent stdio relay over Windows named pipes",
+        "CriticalPath": "Open the selected pipe before forwarding; reads and downstream writes must finish to advance each stream. Shutdown invokes the same underlying pipe shutdown method.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/tunnels/server_bridge.rs:ServerBridge::new/write/close; cli/src/commands/agent_relay.rs:connect_raw/relay_bidirectional; cli/src/tunnels/control_server.rs:handle_fs_connect",
+            "Operation": "Connect to a named pipe and transfer data through split or bidirectional stream operations.",
+            "Cardinality": "One connection per logical stream; read/write operations scale with transferred bytes and partial I/O, with unchanged buffering and forwarding backpressure.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same connection count, read buffer, decoder, copy operations, and cleanup calls; only equivalent pinned-reference forwarding differed.",
+            "CriticalPathEffect": "Connecting and transferring bytes are required for stream progress."
+          },
+          {
+            "Kind": "other",
+            "Location": "cli/src/tunnels/server_bridge.rs:ServerBridge::new and ServerMessageSink use",
+            "Operation": "Await the existing downstream server-message sink after each successfully read chunk.",
+            "Cardinality": "One sink send per existing read chunk; maximum read buffer remains 65,536 bytes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical read-to-send ordering and chunking.",
+            "CriticalPathEffect": "Provides unchanged backpressure before the next read."
+          }
+        ],
+        "ScalingInput": "Active streams and transferred bytes; ServerBridge uses an existing 65,536-byte reusable read buffer per bridge. One selected socket endpoint is connected per relay, not one per discovered endpoint.",
+        "EffectiveConcurrency": "ServerBridge spawns one read pump per bridge and awaits its downstream send for backpressure. The agent relay polls two copy futures concurrently and exits on either EOF/error. handle_fs_connect retains copy_bidirectional. Tokio split synchronization is unchanged.",
+        "CacheBehavior": "No new connection cache. Each stream opens its endpoint once; persistent read buffers, decoding state, and pipe lifetimes remain unchanged.",
+        "MechanismConfidence": "High: read/write/vectored-write/shutdown arms preserve method, arguments, return value, and call count; the diff adds no queues, buffers, loops, handles, or tasks.",
+        "MagnitudeUncertainty": "Transfer rates and concurrent-stream counts are not measured; no changed cost multiplier was found.",
+        "Verdict": "No reportable regression in throughput, retained stream resources, cancellation, or shutdown."
+      },
+      {
+        "Scenario": "Agent CLI connection and gateway WebSocket dialing to a selected local socket endpoint",
+        "CriticalPath": "Named-pipe open, raw-stream WebSocket handshake, and agent initialization precede usable RPCs; subsequent send/receive operations depend on pipe readiness. Gateway dialing ends at the WebSocket handshake.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/commands/agent.rs:connect_ws_over_socket; cli/src/tunnels/agent_host.rs:dial_gateway_target Socket branch",
+            "Operation": "Open the selected local pipe and perform a WebSocket handshake over AsyncPipe.",
+            "Cardinality": "One pipe open and one handshake per selected connection; handshake polling remains readiness-dependent.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical raw-stream connection and client_async calls; underlying Tokio reads/writes/flushes were forwarded using macro projection.",
+            "CriticalPathEffect": "Must finish before agent initialization or gateway frame forwarding."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "cli/src/commands/agent.rs:WsTransport::send/recv and initialize_client",
+            "Operation": "Encode parsed AHP messages as JSON and frame messages through the existing WebSocket transport.",
+            "Cardinality": "Existing encoding per parsed message and framing per transport message; no added metadata, copies, or encoding passes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same messages, JSON conversion, frame conversion, and transport calls.",
+            "CriticalPathEffect": "Initialization and message delivery depend on this work."
+          }
+        ],
+        "ScalingInput": "One selected endpoint per connection, handshake bytes, and subsequent frame/message bytes. TCP endpoint branches do not use the changed Windows enum.",
+        "EffectiveConcurrency": "Handshake stages are awaited sequentially within each connection. Transport send/receive and independent connections retain existing scheduling; the wrapper adds neither serialization nor parallel work.",
+        "CacheBehavior": "No handshake/connection cache is introduced. Existing WebSocket buffers, boxed gateway stream ownership, token handling, and transport lifetime are unchanged.",
+        "MechanismConfidence": "High from the traced local-socket call chain and unchanged direct I/O delegation; the existing real-socket handshake test supplies call-path context, not measured performance evidence.",
+        "MagnitudeUncertainty": "No live Windows WebSocket timing measured; handshake latency and frame sizes are workload-dependent.",
+        "Verdict": "No introduced handshake round trips, extra polling, serialization, or retained heavyweight state."
+      },
+      {
+        "Scenario": "serve-web HTTP requests and WebSocket upgrades proxied to versioned local web servers",
+        "CriticalPath": "Resolve a release, obtain the coalesced server readiness path, open one pipe, then complete Hyper handshake/request forwarding. A missing download returns the existing wait response while downloading runs in a background task; an already-downloaded but stopped server must become ready before connection. WebSocket copying runs after upgrade.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "cli/src/commands/serve_web.rs:get_release_from_cache/get_latest_release/download_version",
+            "Operation": "Resolve the latest commit when needed and download a missing server archive.",
+            "Cardinality": "Latest resolution occurs on cache absence or the existing update checker; a missing active version schedules one existing download task per version key, not one per request.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same release lookup, cache, update checker, download scheduling, and wait response.",
+            "CriticalPathEffect": "Release absence can block resolution; missing-server download occurs behind the existing wait/refresh response."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "cli/src/commands/serve_web.rs:get_version_data_inner/download_version",
+            "Operation": "Check the download cache, create temporary/archive files, and extract a missing release.",
+            "Cardinality": "Cache check at new version-state creation; archive write/extraction per uncached release download, shared by requests using that version state.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same cache checks, archive writes, and extraction.",
+            "CriticalPathEffect": "Downloaded files are needed before server start; no new filesystem work lies in the changed poll methods."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "cli/src/commands/serve_web.rs:start_version",
+            "Operation": "Spawn the downloaded server and monitor its stdout/stderr readiness and process lifetime.",
+            "Cardinality": "One process per active version state; later requests reuse readiness while the server remains alive.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same process creation, readiness barrier, timeout, process-tree kill, and reaping.",
+            "CriticalPathEffect": "An already-downloaded cold process must advertise readiness before the pending pipe connection proceeds."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/commands/serve_web.rs:get_connection/forward_http_req_to_server/forward_ws_req_to_server",
+            "Operation": "Open an upstream named pipe, perform Hyper HTTP handshake and send_request, and copy upgraded WebSocket bytes.",
+            "Cardinality": "One pipe and Hyper connection per proxied request; byte I/O and flush counts remain controlled by the unchanged Hyper/copy consumers.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Already opened a fresh pipe per request and invoked identical HTTP/upgrade/copy operations.",
+            "CriticalPathEffect": "Required before returning the upstream response or delivering upgraded traffic."
+          }
+        ],
+        "ScalingInput": "R proxied requests and V distinct (quality, commit) server keys: R pipe connections, but startup/download work is shared per live version state, not repeated per request. Streaming bytes control subsequent I/O work.",
+        "EffectiveConcurrency": "Version-state access is mutex-protected and startup is coalesced per key. Different versions can run concurrently; each request has its own pipe and spawned Hyper connection. Bidirectional copying and server idle/active timers retain their prior scheduling.",
+        "CacheBehavior": "The latest-release cache serves normal pathless requests. Disk downloads are cached by commit and in-flight/running version state is keyed by (quality, commit); requests share the existing readiness barrier, and state is removed when the version task ends. No cache behavior changes in this diff.",
+        "MechanismConfidence": "High: the changed wrapper cannot alter version grouping or boundary placement; all five poll methods still invoke exactly one matching underlying Tokio operation and preserve vectored-write support.",
+        "MagnitudeUncertainty": "No browser-request, download, process-startup, or Windows I/O durations measured; their existing costs are not introduced by this PR.",
+        "Verdict": "No new per-request startup, boundary fan-out, cache defeat, buffering, or synchronous work."
+      },
+      {
+        "Scenario": "Managed agent-host HTTP/WebSocket proxying and management-socket upgrade requests",
+        "CriticalPath": "Ordinary proxy requests await ensure_server, pipe open, and upstream handshake/request. Cold startup may require release download and process readiness. Management POST /upgrade awaits latest-release lookup and, when needed, a downloaded release before responding; delayed kill/restart is off the response critical path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/tunnels/agent_host.rs:handle_request/run_management_accept_loop and cli/src/async_pipe.rs:AsyncPipeListener::accept",
+            "Operation": "Accept management pipe connections or open an upstream agent pipe, then run Hyper HTTP or WebSocket I/O.",
+            "Cardinality": "One pipe per proxy connection or management acceptance; one replacement named-pipe server instance per acceptance. No extra opens or poll invocations are added.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same pipe acceptance/opening and same Hyper/upgrade operations.",
+            "CriticalPathEffect": "Required for request delivery and response transfer."
+          },
+          {
+            "Kind": "network",
+            "Location": "cli/src/tunnels/agent_host.rs:get_latest_release/ensure_downloaded/get_cached_or_download",
+            "Operation": "Resolve release metadata and fetch missing server archives.",
+            "Cardinality": "Existing latest lookup per normal invocation under its mutex; download only for absent archive and an accepted upgrade/cold-start path, with background prefetch unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same lookup frequency, fallback state, archive cache, upgrade gate, and critical-path awaits.",
+            "CriticalPathEffect": "Uncached initial startup and accepted upgrade download can delay their existing caller; restart after the response is delayed/background."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "cli/src/tunnels/agent_host.rs:ensure_downloaded",
+            "Operation": "Check the server cache and write/extract a missing archive.",
+            "Cardinality": "Checks per ensure_downloaded call; writes/extraction only on the existing cache-miss path.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical cache names, file operations, and archive extraction.",
+            "CriticalPathEffect": "Release files must be present before process startup or a successful upgrade response."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "cli/src/tunnels/agent_host.rs:run_server/kill_running_server_within/handle_upgrade_request",
+            "Operation": "Spawn one managed server, observe readiness, and request/reap its termination before the existing delayed restart.",
+            "Cardinality": "One active managed-server process per manager; one kill/restart sequence per accepted upgrade.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same process, readiness ownership, kill request, exit barrier, and delayed restart.",
+            "CriticalPathEffect": "Initial readiness blocks initial proxying; upgrade termination/restart is scheduled after sending the response."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "cli/src/tunnels/agent_host.rs:json_response and Hyper proxy helpers",
+            "Operation": "Serialize management response JSON and forward existing HTTP headers or WebSocket frames.",
+            "Cardinality": "One existing JSON response per management request and unchanged protocol framing.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same response DTOs, serialization, headers, and framing.",
+            "CriticalPathEffect": "Needed to emit the management response and transfer proxied traffic."
+          }
+        ],
+        "ScalingInput": "Concurrent proxy connections each open one pipe; a manager has one shared managed server and one management listener. Upgrade requests each retain the existing serialized latest lookup, while only the request acquiring upgrade_in_progress proceeds with download and scheduled restart.",
+        "EffectiveConcurrency": "Server startup is serialized per manager. Listener acceptance is sequential, with independent spawned HTTP connection tasks. latest_release mutex serializes release lookups, and upgrade_in_progress allows one accepted upgrade sequence. Existing background update, delayed kill, and restart tasks remain unchanged.",
+        "CacheBehavior": "ensure_server reuses the live-server readiness barrier; starting is serialized by the manager's starting mutex. Archives are cached by quality/commit. get_latest_release still queries upstream on each normal invocation and uses cached release data as a failure fallback, not a new success-hit cache. Background pre-download can make upgrade download a cache hit.",
+        "MechanismConfidence": "High that these boundary costs remain pre-existing: the diff only replaces pin projection with safe pinned borrows, without changing manager/listener/transport lifecycle or upstream calls.",
+        "MagnitudeUncertainty": "Management traffic prevalence and cold-start/download durations are unmeasured, but no changed critical-path operation or multiplier exists.",
+        "Verdict": "No reportable performance regression; existing upgrade scheduling and serialized boundary calls are not attributable to this PR."
+      },
+      {
+        "Scenario": "Building the CLI on Windows and unchanged Unix runtime paths",
+        "CriticalPath": "Build dependency resolution and compilation precede execution; the removed crates were a Windows-only procedural-macro dependency. Unix AsyncPipe remains a UnixStream alias with unchanged operations.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other",
+            "Location": "cli/Cargo.toml:[target.'cfg(windows)'.dependencies] and cli/Cargo.lock",
+            "Operation": "Dependency resolution and compilation of the removed pin-project procedural macro and its support crate.",
+            "Cardinality": "Two packages removed, with no added packages or version replacements in the complete lockfile diff.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Windows builds included pin-project and pin-project-internal to generate field projection; the PR removes that requirement.",
+            "CriticalPathEffect": "Only build-time work is removed; no expensive runtime initialization is introduced."
+          }
+        ],
+        "ScalingInput": "Clean versus incremental builds; no runtime collection or message scale is added by the dependency deletion.",
+        "EffectiveConcurrency": "No build profile or runtime scheduler changes; release optimization, LTO, and codegen-units are unchanged.",
+        "CacheBehavior": "Removing pin-project and pin-project-internal eliminates those build artifacts from the dependency graph. Existing pin-project-lite transitive dependencies and all remaining package versions are unchanged.",
+        "MechanismConfidence": "High: complete manifest and lockfile hunks contain only dependency deletion, and the Unix cfg branch is untouched.",
+        "MagnitudeUncertainty": "Build-time savings are not measured and are not treated as proof of a fixed historical performance regression.",
+        "Verdict": "No regression and no qualifying regression-fix learning signal: dependency removal alone provides no concrete historical runtime/build symptom or introducing-commit evidence."
+      }
+    ],
+    "Summary": "Completed the performance-review pass for PR #354416, head 98c62959908f3c5e8253dce50e7dd0b48baa9250 against base 281d13b6dbb0010824c5a15b782d9f71639e9008. Inspected the complete three-file inventory and every diff page, loaded the required focus documents, and traced named-pipe clients, listeners, split streams, RPCs, WebSocket transports, HTTP proxies, caches, downloads, managed subprocesses, and cleanup. The Windows rewrite preserves one underlying Tokio call per wrapper poll and adds no allocation, copies, locks, retries, buffers, or boundary operations. No high-confidence diff-introduced performance findings or concrete regression-fix provenance signals qualified. Review is static; Windows runtime durations were not measured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-20T21:30:14.935924736Z",
+    "CompletedAt": "2026-12-20T21:32:32.967045252Z",
+    "WallClockMilliseconds": 138031,
+    "ModelCalls": 8,
+    "InputTokens": 264202,
+    "OutputTokens": 6051,
+    "TotalTokens": 270253,
+    "ReasoningTokens": 829,
+    "CacheReadTokens": 206642,
+    "CacheWriteTokens": 57536,
+    "APIDurationMilliseconds": 113920,
+    "ToolCalls": 35,
+    "NanoAIUnits": 22506220000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 206642,
+      "cache_write": 57536,
+      "input": 24,
+      "output": 6051
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
