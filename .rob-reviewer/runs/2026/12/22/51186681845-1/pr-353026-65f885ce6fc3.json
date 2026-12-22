@@ -1,0 +1,239 @@
+{
+  "PullRequest": {
+    "Number": 353026,
+    "Title": "Give agent browser pages their originating chat as owner",
+    "Body": "In the Agents window, agent-host browser tool calls often run before any chat view claims them, so they run without a chat context. The browser tools took their page owner only from that context, so these pages got the placeholder owner `\u003cdefault\u003e`. Since we started keeping agent pages with their owning session, pages with that owner are never shown: the agent can drive the page, but the user never sees it. A subagent's calls also got a different owner depending on which view, if any, claimed them: the parent chat, the subagent's own editor, or `\u003cdefault\u003e`.\n\nThis PR:\n- Uses the chat that made the call as the page owner. The agent host always passes this originating chat; local chats fall back to the rendering chat. A chat's browser calls now share one owner, so its pages, network settings and Playwright state stay together whichever view claims them.\n- Passes the chat's sandbox network restrictions with the call even when no chat view renders it, so a sandboxed chat's headless browser calls keep its restrictions, and the pages they open stay visible only to that chat's agent.\n- Resolves a subagent chat's owner to its parent session, since subagent chats aren't listed among a session's chats.\n- Opens a page in its owner's widget: the chat's own widget, an open subagent editor, or, for a subagent, its parent chat's widget. A peer chat with no widget doesn't borrow the default chat's, so its page stays in the background.\n- Lists pages owned by nested subagents in a chat's Browsers pill, in both the editor window and the Agents window.\n- Keeps a session's browser pages alive while another of its chats is shown, such as a subagent's chat opened from the root chat. Each chat has its own set of open editors there, and switching to another chat used to close and dispose the session's pages, so they vanished from the Browsers pill, Quick Open Browser Tab and the Browser button. Pages are only kept while the open editors are actually being swapped, so closing a tab yourself still closes its page.\n- Shows the Browsers pill in a subagent's chat in the Agents window, listing the session's pages (the root chat's and all of its subagents'), so you can get to the page a subagent is working in. That chat's other pills stay hidden, since they describe the parent session.\n- Releases a subagent's Playwright session and network hold when its session's chat is disposed.\n- Keeps rejecting pages whose owner is unknown, so a background session's page no longer appears in whichever session is selected (#351667).\n\nIt doesn't change when the share-existing-page prompt shows: calls without a chat context still skip it, and the page list no longer tells the agent it can offer one for those calls.\n\nFixes https://github.com/microsoft/vscode/issues/352918",
+    "URL": "https://github.com/microsoft/vscode/pull/353026",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "kycutler",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "017dc840adeffd51cb5e55549cdf9d743f9f8843",
+    "HeadRef": "kycutler/352918-agents-window-agent-opened-browser-pages",
+    "HeadSHA": "65f885ce6fc3146f1927c34b6ad4db868cc65329",
+    "CreatedAt": "2026-12-10T20:55:43Z",
+    "UpdatedAt": "2026-12-22T19:41:17Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-0CF09CD69509",
+      "Focus": "performance-review",
+      "Path": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionInputPills.ts",
+      "Side": "RIGHT",
+      "Line": 232,
+      "Severity": "medium",
+      "Confidence": 0.99,
+      "ConfidenceRationale": "The nested loops establish the scaling directly. The caller at lines 669-676 recomputes owner IDs on session-state changes and browser-label signals; `_refreshBrowserListeners` at lines 1298-1304 subscribes to every known browser's label changes. BrowserEditorInput forwards title, favicon, navigation, and loading changes to that event. No inner-loop indexing or memoization bounds this work.",
+      "PerformanceCategory": "cpu",
+      "MechanismFamily": "repeated-work",
+      "PerformanceResource": "Chat-catalogue scans, URI parsing/comparison work, and temporary URI objects on the renderer thread.",
+      "PerformanceScaling": "For C catalogue chats and D distinct reachable descendants, each refresh performs C × (D + 1) iterations; when most chats are descendants this is O(C²), including for sibling-only subagents. The work repeats for each observed label or session-state update.",
+      "PerformanceOutcome": "Increased synchronous renderer latency and allocation/GC pressure during browser-pill refreshes.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "The workbench helper scanned the chat catalogue once to collect direct children, with O(C) URI parsing. SessionBrowsersControl likewise made one O(C) pass.",
+      "ChangedBehavior": "Browser-owner collection now scans the entire chat catalogue for each reachable chat, reparsing both chat and parent URIs on each scan in the workbench implementation. Even a flat collection of sibling subagents incurs quadratic work.",
+      "CausalDiffEvidence": "The added outer traversal at lines 230-232 re-enters `for (const chat of state.chats)` for every discovered descendant. Previously the function scanned `state.chats` once. The same nested full-list traversal is added in `SessionBrowsersControl._collectOwnerIds` at lines 125-126.",
+      "Title": "Index child chats before walking browser owners",
+      "Impact": "In a long-running session with many accumulated subagents, ordinary browser navigation/loading and session-summary updates repeatedly run quadratic work on the renderer thread, slowing chat-input and browser-pill responsiveness and creating URI-allocation/GC pressure. Nested subagents are not required to trigger it.",
+      "Evidence": "`getAgentHostSessionBrowserOwnerIds` queues each newly visited descendant, then scans and parses all `state.chats` again for that descendant. The visited set prevents cycles but does not prevent these repeated scans. `browserInputs` invokes this synchronously before producing pill entries. SessionBrowsersControl repeats the same collection-wide scan on its browser-label and chat-list invalidations.",
+      "Recommendation": "Build a parent-to-children index in one pass, parsing each URI once, then traverse only indexed children while retaining the cycle guard. Apply the same linear traversal to SessionBrowsersControl._collectOwnerIds."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "synchronous-ui-work",
+      "serialization-allocation",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "cache-lifecycle",
+      "boundary-fanout",
+      "missing-coalescing",
+      "concurrency-burst",
+      "eager-work"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Refresh the Browsers pill while a session accumulates direct or nested subagents, including during browser navigation and loading.",
+        "CriticalPath": "Owner collection runs synchronously in the renderer before derived browser lists and pill entries can update. Browser title, favicon, navigation, loading, and session-state changes invalidate this path.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "C catalogue chats and D distinct reachable descendants after the visited-set cycle guard. Even D sibling subagents require C × (D + 1) iterations; most chats being descendants gives quadratic work.",
+        "EffectiveConcurrency": "Single renderer thread. Derived observables reuse a result while dependencies remain unchanged, but each observed invalidation can rerun the traversal; there is no indexing inside it.",
+        "CacheBehavior": "Derived values cache between invalidations, not across browser-label or session-state changes. Each recomputation reconstructs owner sets; the workbench version reparses catalogue URIs for every visited parent.",
+        "MechanismConfidence": "Very high: both added nested traversals, their observable callers, and browser-label event forwarding are directly traced. All catalogue and known-browser reads on this computation path are in-memory; no per-chat IPC or network request is involved.",
+        "MagnitudeUncertainty": "Actual chat counts, event frequency, and renderer durations are unmeasured. Long-lived sessions with many subagents are the scaling trigger; no deep nesting is required.",
+        "Verdict": "Reported one medium-severity repeated-work regression covering both browser-owner traversal implementations. Previously each implementation scanned the catalogue once."
+      },
+      {
+        "Scenario": "Open a page from an agent-host chat or subagent without a rendering chat context, including sandboxed and remote-network calls.",
+        "CriticalPath": "Restriction propagation and session-network readiness finish before tool execution. Page creation, navigation, and Playwright page discovery/summary then complete before the tool returns. Automatic editor opening is launched separately and is not awaited by page creation.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/tools/browserTools.contribution.ts:invoke; src/vs/platform/browserView/node/playwrightService.ts:setSessionNetworkRestrictions",
+            "Operation": "Forward sandbox restrictions from renderer to shared process and then to main-process browser sessions.",
+            "Cardinality": "One renderer-to-shared call and one shared-to-main call per invocation carrying restrictions; main scans existing views. There is no per-descendant fan-out.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same propagation already occurred for calls with rendering context; headless calls did not carry restrictions through this path.",
+            "CriticalPathEffect": "Awaited before the browser tool runs."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/browserViewWorkbenchService.ts:_startNetworkProxy; src/vs/workbench/api/browser/mainThreadBrowserTunnelProxy.ts",
+            "Operation": "Acquire an extension-host network proxy and publish its configuration to main.",
+            "Cardinality": "One effective startup per distinct cold network authority, shared by all chat/page references; warm acquisitions reuse the existing proxy. Failed startup can be retried.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The acquisition mechanism and authority-level coalescing already existed. Resolving a formerly unknown headless/subagent owner can now select its actual remote network rather than no network.",
+            "CriticalPathEffect": "Remote-network readiness is awaited before tool/page operations."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/browserViewWorkbenchService.ts:createBrowserView/_getOrCreateLazy; src/vs/platform/browserView/node/playwrightService.ts:_initSession",
+            "Operation": "Create the main-process browser view and lazily create a Playwright CDP group/connection.",
+            "Cardinality": "One view creation per new page; one cold Playwright initialization per distinct chat session ID, coalesced for concurrent calls to that ID.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same boundaries existed. Calls were keyed by rendering context or the shared default ID instead of the authoritative originating chat.",
+            "CriticalPathEffect": "View resolution and Playwright readiness precede the returned page summary."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/tools/openBrowserTool.ts:_openNewPage; src/vs/workbench/api/node/extHostBrowserTunnelProxy.ts",
+            "Operation": "Navigate the page and, for remote networks, connect through the authority's tunnel proxy.",
+            "Cardinality": "One requested navigation per new page plus the page's ordinary resource requests; destination connections use the existing proxy and its established connection limits.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Pages already navigated and used this proxy infrastructure. Ownership resolution now selects the originating chat's network and sandbox policy.",
+            "CriticalPathEffect": "Navigation and DOM readiness are awaited before the summary; remote socket setup can contribute latency."
+          }
+        ],
+        "ScalingInput": "Tool-call count, distinct originating chats, requested new pages, and distinct network authorities. Existing unsandboxed page reuse remains in place; sandboxed calls intentionally use isolated pages.",
+        "EffectiveConcurrency": "Configuration updates serialize per Playwright session ID; initialization is coalesced per ID, not globally. Different originating chats have independent sessions. Proxy startup is shared and coalesced by network authority, so multiple chats on one host do not start separate proxies.",
+        "CacheBehavior": "Warm Playwright sessions are reused and concurrent cold initialization joins an existing promise. Renderer network readiness is cached per chat and retried after failure. Proxy references and startup promises are shared per authority. Restrictions are still forwarded on each invocation that supplies them.",
+        "MechanismConfidence": "High: restriction forwarding, per-key serialization/initialization, proxy authority grouping, page creation, and summary waits were traced to their implementations.",
+        "MagnitudeUncertainty": "Network latency and the number of simultaneous chats/pages are workload-dependent; no timings were measured.",
+        "Verdict": "No additional reportable regression. Separate chat state and headless restriction enforcement are intentional behavior changes; existing grouping prevents per-chat proxy startup fan-out."
+      },
+      {
+        "Scenario": "Navigate, screenshot, or list pages from the originating chat regardless of which view renders the call.",
+        "CriticalPath": "Common restriction/network setup precedes invocation. Navigation awaits Playwright completion; screenshots await optional selector bounds and image capture. Listing reads contextual pages and formats the result synchronously.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/tools/navigateBrowserTool.ts:invoke; src/vs/platform/browserView/node/playwrightService.ts:invokeFunction",
+            "Operation": "Invoke Playwright navigation over the shared-process/CDP path.",
+            "Cardinality": "One logical Playwright invocation per navigation, with protocol messages and page requests determined by that navigation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same operation count and waits; the originating chat now supplies the session/network identity.",
+            "CriticalPathEffect": "Awaited before the tool result."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/tools/screenshotBrowserTool.ts:invoke",
+            "Operation": "Optionally resolve selector geometry through Playwright, then capture screenshot bytes from the browser view.",
+            "Cardinality": "At most one geometry invocation plus one capture per screenshot. Image size controls returned bytes; no new copying loop is added.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same screenshot path and payload; the changed sandbox check can reject unavailable pages before capture.",
+            "CriticalPathEffect": "Both operations finish before returning screenshot content."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/tools/navigateBrowserTool.ts:invoke",
+            "Operation": "Load the requested URL or perform reload/back/forward in the existing page.",
+            "Cardinality": "One logical navigation and its normal resource requests per call, unchanged by the identity helpers.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same navigation behavior; network selection now consistently follows the originating chat when a view context differs.",
+            "CriticalPathEffect": "DOM-content readiness is awaited."
+          }
+        ],
+        "ScalingInput": "One target page per navigation/screenshot, screenshot byte size, and the number of contextual pages for listing.",
+        "EffectiveConcurrency": "Common configuration updates serialize per chat. Playwright initialization joins per-chat in-flight initialization. Navigation and screenshot operation counts are unchanged; page listing performs no per-page remote read.",
+        "CacheBehavior": "Known view models and initialized Playwright sessions are reused. The diff changes session identity and restriction selection, not screenshot buffering, image dimensions, page-list serialization, or action repetition.",
+        "MechanismConfidence": "High: invocation implementations show unchanged action/capture calls and local page-list reads.",
+        "MagnitudeUncertainty": "Page complexity, navigation duration, screenshot dimensions, and contextual page counts vary, but the changed lines do not increase these operation counts.",
+        "Verdict": "No separate performance regression. Metadata propagation alone does not establish additional expensive work beyond the setup accounted for above."
+      },
+      {
+        "Scenario": "Place a newly created subagent page in its own or ancestor chat widget, or leave a peer chat's page inactive.",
+        "CriticalPath": "Owner-widget lookup runs during automatic editor placement, which is not awaited by the page-creation result. Group selection and editor opening follow the lookup.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "Ancestor depth, number of existing widgets, and chats in the held session snapshot; a visited resource set bounds cycles.",
+        "EffectiveConcurrency": "Synchronous widget and ancestor scans in the renderer; no asynchronous request is issued by ancestor-state lookup. The helper is called at two existing widget-lookup sites.",
+        "CacheBehavior": "Parent resolution uses getSubscriptionUnmanaged, which only reads the existing subscription map and does not subscribe or fetch missing state. Widget lookup uses existing widgets. The newly injected connections service is registered for delayed instantiation.",
+        "MechanismConfidence": "High that the new lookup is local: unmanaged subscription implementation and delayed service registration were inspected.",
+        "MagnitudeUncertainty": "Very deep subagent chains or many widgets increase local scans, but this path runs per created/opened page rather than per loading update. No realistic independently significant regression was established.",
+        "Verdict": "No reportable regression. No new network, filesystem, database, or subprocess boundary was found in the added widget-resolution path."
+      },
+      {
+        "Scenario": "Switch between chats of the same session, explicitly close a browser tab, or dispose/archive/remove its owning session.",
+        "CriticalPath": "The working-set applying flag is read synchronously during editor disposal. A same-session working-set swap now vetoes browser destruction. Explicit closes outside application still dispose; forced archive/removal disposal bypasses the veto. Playwright cleanup is dispatched without awaiting it.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/common/browserEditorInput.ts:dispose; src/vs/workbench/contrib/browserView/common/browserView.ts:BrowserViewModel.dispose",
+            "Operation": "Destroy the main-process browser view when input/model disposal is allowed.",
+            "Cardinality": "One destruction per disposed page. Same-session working-set replacement now suppresses these destructions; explicit and forced closes retain them.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Changing chats within the same active session allowed input/model disposal and destroyed the pages. Cross-session preservation already existed.",
+            "CriticalPathEffect": "Destruction is dispatched asynchronously; preserving pages avoids later reconstruction for the swap scenario."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/browserView/electron-browser/tools/browserTools.contribution.ts:onDidDisposeSession; src/vs/platform/browserView/node/playwrightService.ts:disposeSession; src/vs/platform/browserView/node/browserViewGroupRemoteService.ts:RemoteBrowserViewGroup.dispose",
+            "Operation": "Dispose Playwright sessions and their main-process CDP groups, and release renderer network holds.",
+            "Cardinality": "One disposeSession call per distinct matching tracked ID plus the disposed resource itself; group destruction occurs only for an initialized live group. Proxy release occurs only after the authority's last reference is removed.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Cleanup only addressed each exact disposed resource string. The diff adds tracked originating/subagent IDs to that cleanup.",
+            "CriticalPathEffect": "Not awaited by chat disposal; does not serialize user progress on a cleanup round trip."
+          }
+        ],
+        "ScalingInput": "Open browser pages in the session, tracked distinct tool chat IDs, and resources in the disposal event. The matching set deduplicates IDs before cleanup.",
+        "EffectiveConcurrency": "Working-set state is managed by the existing restore lifecycle. Disposal emits one asynchronous Playwright cleanup per distinct matched chat ID, without a new global limiter; network reference releases share authority-level proxy ownership.",
+        "CacheBehavior": "Browser inputs/models remain known during working-set replacement and can be reopened without recreating pages. Parent disposal removes matching tracked IDs and per-chat network holds. Playwright connections also retain the existing inactivity timeout.",
+        "MechanismConfidence": "High: disposal vetoes, forced cleanup, model-to-main destruction, network reference counting, and Playwright inactivity cleanup were inspected.",
+        "MagnitudeUncertainty": "Retained live page memory and number of cleanup IDs depend on session usage. The preservation is intentional and bounded by existing close/archive/removal lifecycles; no new independently proven retention leak was established.",
+        "Verdict": "No additional finding. The change intentionally preserves live pages during chat swaps and expands cleanup. No regression-fix provenance signal was submitted because a separate historical performance regression and its introducing change were not established at the required confidence."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 25 changed files and all diff pages against base 017dc840adeffd51cb5e55549cdf9d743f9f8843. Submitted one high-confidence medium-severity finding for quadratic browser-owner traversal, deduplicated across both implementations. Reviewed ownership lookup, tool setup/actions, proxy grouping, cold/warm initialization, page retention, and cleanup; no other concrete diff-introduced performance regression qualified. Static read-only review; duration and prevalence remain unmeasured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-22T22:30:06.519007585Z",
+    "CompletedAt": "2026-12-22T22:34:37.089096586Z",
+    "WallClockMilliseconds": 270570,
+    "ModelCalls": 17,
+    "InputTokens": 1107375,
+    "OutputTokens": 11162,
+    "TotalTokens": 1118537,
+    "ReasoningTokens": 3667,
+    "CacheReadTokens": 1005479,
+    "CacheWriteTokens": 101845,
+    "APIDurationMilliseconds": 238546,
+    "ToolCalls": 90,
+    "NanoAIUnits": 46688240000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1005479,
+      "cache_write": 101845,
+      "input": 51,
+      "output": 11162
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
