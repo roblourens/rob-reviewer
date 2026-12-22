@@ -1,0 +1,345 @@
+{
+  "PullRequest": {
+    "Number": 150167,
+    "Title": "Use an `UtilityProcess` for the extension host",
+    "Body": "When launching with `VSCODE_USE_UTILITY_PROCESS=1`, will use the new `UtilityProcess` Electron proposed API for the extension host, and use a `MessageChannel` instead of a named pipe for renderer \u003c-\u003e ext host communication.\r\n\r\nObserved problems with `UtilityProcess` implementation:\r\n* all env values must be strings, otherwise the env is ignored.\r\n* args/execArgv shapes are different compared to nodejs\r\n* on('spawn') / on('exit') are never fired\r\n* ❗ cannot observe that a process exits gracefully (exit code 0) -- causes the shutdown to always take 6s\r\n\r\nTo test:\r\n* check that the extension host process can be brought into debugging mode (e.g. via profiling)",
+    "URL": "https://github.com/microsoft/vscode/pull/150167",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "alexdima",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "695e856c9ae05b315766a44613cdcb3ff688ead5",
+    "HeadRef": "alexd/ext-host-utility-process",
+    "HeadSHA": "1e329353db251c18f9be9358ca75a4f011787b3a",
+    "CreatedAt": "2022-05-23T09:40:27Z",
+    "UpdatedAt": "2022-07-08T23:25:45Z",
+    "MergedAt": "2022-05-24T14:42:48Z",
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-BA6687EF0C05",
+      "Focus": "performance-review",
+      "Path": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts",
+      "Side": "LEFT",
+      "Line": 660,
+      "Severity": "high",
+      "Confidence": 0.99,
+      "ConfidenceRationale": "The restart-to-dispose call chain and removal of the only per-host kill timer are explicit. The extension-host bootstrap itself documents endless JavaScript/nextTick loops; its native watchdog only reacts to parent death, not an extension-host restart. No timing measurements are assumed.",
+      "PerformanceCategory": "cpu",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceResource": "CPU cores and heaps belonging to unresponsive extension-host subprocesses.",
+      "PerformanceScaling": "Each restart of a host whose event loop is stuck can leave another live subprocess; the cost persists for the rest of the application session rather than being bounded by the previous 10-second cleanup timer.",
+      "PerformanceOutcome": "Restarting an unresponsive extension host can leave its CPU-consuming process running alongside the replacement, preserving CPU saturation and accumulating process memory.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "After disposing an initialized host, terminate() scheduled _cleanResources() after 10 seconds; that method called _extensionHostProcess.kill() through the main-process starter. Failed handshakes also invoked that cleanup.",
+      "ChangedBehavior": "The replacement _terminate() only disposes registered resources. The named-pipe disposer sends a termination message and closes the socket, but the delayed out-of-process kill and _cleanResources() have been deleted.",
+      "CausalDiffEvidence": "The deleted line 660 scheduled setTimeout(() =\u003e this._cleanResources(), 10 * 1000), and the same diff deletes _cleanResources(), including _extensionHostProcess.kill(). No replacement kill is registered in the new disposal path.",
+      "Title": "Keep the delayed kill fallback for unresponsive hosts",
+      "Impact": "With the default named-pipe transport, restart an extension host stuck in an endless JavaScript or nextTick loop. It cannot handle either the terminate message or socket-close event, so the old process keeps consuming CPU after the replacement starts. The main-process six-second exit wait only runs on application shutdown and does not bound ordinary restarts.",
+      "Evidence": "AbstractExtensionService.restartExtensionHost() calls stopExtensionHosts(), which disposes each ExtensionHostManager; ExtensionHostManager.dispose() calls LocalProcessExtensionHost.dispose(). The new _terminate() at lines 189-196 only disposes _toDispose. Its pipe cleanup at lines 500-509 relies on child-side event handling. extensionHostProcess.ts:300-309 explicitly handles endless-loop scenarios using a watchdog tied to initData.parentPid, which remains alive during restart.",
+      "Recommendation": "Restore a bounded per-host kill fallback after graceful disposal, including failed initialization; cancel it when the host exits. Do not rely solely on child-side message or close handlers to reap an unresponsive process."
+    },
+    {
+      "ID": "PERF-F93FE3D3FD85",
+      "Focus": "performance-review",
+      "Path": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts",
+      "Side": "RIGHT",
+      "Line": 452,
+      "Severity": "medium",
+      "Confidence": 0.99,
+      "ConfidenceRationale": "The new transport starts a port without registering any disposal action, while the sole disposal entry point only disposes _toDispose. The child terminates on a terminate message or port close, neither of which this path issues. Restart ownership and per-restart process creation were traced directly.",
+      "PerformanceCategory": "memory",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceResource": "Live utility extension-host subprocesses, their initialized extension heaps, active timers/watchers, and message-port listener graphs.",
+      "PerformanceScaling": "With VSCODE_USE_UTILITY_PROCESS enabled, each successful restart creates one replacement process per local-process affinity without terminating its predecessor; retained resources grow with restart count until the window/application closes.",
+      "PerformanceOutcome": "Repeated extension-host restarts accumulate initialized extension-host processes and memory, with continuing background extension work competing with the active host.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Every local host used the named-pipe transport, and disposal sent MessageType.Terminate, disposed the socket/protocol, and scheduled process cleanup.",
+      "ChangedBehavior": "The new utility-process handshake starts the MessagePort and returns send/onMessage closures without adding a termination or port-close disposable. _terminate() now only disposes _toDispose, so disposing a utility host leaves its transport and process active.",
+      "CausalDiffEvidence": "Added line 452 starts the new persistent port, and added lines 454-457 expose it only through a protocol with no registered cleanup. The old transport-independent terminate() is deleted and replaced by _terminate() at lines 189-196, leaving this new branch outside all transport cleanup.",
+      "Title": "Register cleanup for the utility-host message port",
+      "Impact": "Use Restart Extension Host while the utility-process option is enabled. Even a healthy old host receives no shutdown notification, so its initialized extensions remain resident while another host is created. This is a process/memory leak, not merely a missing lifecycle event.",
+      "Evidence": "The new _performMessagePortHandshake() at lines 447-457 installs port.onmessage and calls port.start(), but never registers cleanup. In contrast, _performNamedPipeHandshake() registers a disposer at lines 500-509. LocalProcessExtensionHost.dispose() only invokes _terminate(), whose sole cleanup is _toDispose.dispose(). extensionHostProcess.ts:113-117 terminates the utility child on port close, and lines 234-239 handle MessageType.Terminate. AbstractExtensionService.ts:815-823 and 968-970 dispose old managers and create replacements during restart; parent-liveness checks do not fire while that same window remains alive.",
+      "Recommendation": "Register a disposer as soon as the port is acquired that sends graceful termination and closes/releases the port and its handlers. Ensure a port acquired after disposal is immediately cleaned up as well."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "boundary-fanout",
+      "serialization-allocation",
+      "missing-coalescing",
+      "concurrency-burst",
+      "cache-lifecycle"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Normal local extension-host startup, including extension-development startup with a configured debug port",
+        "CriticalPath": "A new usesUtilityProcess() main-process RPC precedes the existing parallel host allocation, pipe listening, debug-port search, and shell-environment wait. Startup then awaits start(), child connection, Ready, initialization-data collection/serialization, and Initialized before the manager exposes its proxy. Extension activation waits on this proxy.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:212",
+            "Operation": "Query whether the main process supports and enables utility hosts.",
+            "Cardinality": "One additional request/response per newly started local host, H per startup or restart; not per extension or RPC message.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No feature-query RPC; startup prerequisites began immediately.",
+            "CriticalPathEffect": "Must complete before the parallel startup prerequisites begin."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/extensions/electron-main/extensionHostStarter.ts:190-199",
+            "Operation": "Allocate a host ID through IPC, then start one child_process.fork through the existing start service call.",
+            "Cardinality": "One allocation call, one start call, and one subprocess per local-process affinity group.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same allocation/start service calls and one fork per group were used.",
+            "CriticalPathEffect": "Child startup and connection gate the Ready/Initialized handshake."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:_tryListenOnPipe and _performNamedPipeHandshake",
+            "Operation": "Listen on a local named pipe and connect the child, then exchange startup and extension RPC messages.",
+            "Cardinality": "One listener and one child connection per host; startup messages remain host-level.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same named-pipe transport and handshake were used.",
+            "CriticalPathEffect": "Connection and handshake must finish before extension activation."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/base/parts/sandbox/electron-browser/preload.js:94-103; src/vs/platform/shell/node/shellEnv.ts:getResolvedShellEnv",
+            "Operation": "Fetch shell environment through IPC, potentially spawning a Unix login shell that invokes the executable to print its environment.",
+            "Cardinality": "One preload invocation per window, with at most one eligible shell-resolution operation shared by the main-process promise; no shell spawn on skipped Windows/CLI paths.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical preload request, promise coalescing, shell-spawn eligibility, and startup wait.",
+            "CriticalPathEffect": "Startup awaits the already-started shared environment promise."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:_tryFindDebugPort; src/vs/base/node/ports.ts:doFindFreePort",
+            "Operation": "Invoke the native service and probe loopback TCP ports for extension debugging.",
+            "Cardinality": "Zero without a configured debug port; otherwise one service call and at most ten sequential connection attempts per host, with a five-second result timeout.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same service call, probe count, and timeout.",
+            "CriticalPathEffect": "Runs in parallel with other prerequisites but must resolve before start options are finalized."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/extensionService.ts:_createLocalExtensionHostDataProvider; src/vs/workbench/services/extensions/electron-sandbox/cachedExtensionScanner.ts",
+            "Operation": "Read cached/scanned extension descriptions and load bootstrap/extension-host modules.",
+            "Cardinality": "Native scans are shared through scannedExtensions and use system/user caches; web scanning remains grouped by system/user/development. Initialization serializes the resulting E descriptions per host as before.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same scanning providers, caches, bootstrap loading, and initialization-data dependency existed.",
+            "CriticalPathEffect": "Initial extension data is required after Ready; bootstrap module loading is required before Ready."
+          }
+        ],
+        "ScalingInput": "H local-process affinity groups per window, not one process per extension; E installed extension descriptions contribute to each host's initialization payload. Debugging performs at most ten port probes per configured host.",
+        "EffectiveConcurrency": "The feature query is serialized ahead of startup prerequisites. Those prerequisites otherwise run through Promise.all, and different affinity hosts can start concurrently. Port probes are sequential within each search. Main-process fork calls execute on its event loop; the diff introduces no new global process-creation burst.",
+        "CacheBehavior": "start() memoizes the in-flight/resolved/rejected protocol promise per host object. Shell environment resolution starts in preload and is shared by a window promise; eligible Unix shell spawning is further coalesced by a main-process promise, including rejection. Native extension scanning exposes a shared promise and requests disk caches; restarts use the registered extension collection rather than rescanning native extensions. No new cache invalidation or negative-cache retry behavior was found.",
+        "MechanismConfidence": "High confidence in the traced startup ordering, H-group process cardinality, shared shell/native-scan promises, and debug-probe bound.",
+        "MagnitudeUncertainty": "The added feature RPC has no measured duration here. No realistic independently slow/scaling new boundary beyond this constant per-host query was established.",
+        "Verdict": "No separate startup regression reported: the new serial query is small and the existing expensive prerequisites retain their grouping and caching."
+      },
+      {
+        "Scenario": "Opt-in utility-host startup and steady-state extension RPC traffic",
+        "CriticalPath": "The feature query and existing prerequisites precede one UtilityProcess construction. Main transfers the channel endpoints to child and renderer; the child and renderer install buffered listeners and complete the existing Ready/Initialized handshake. Individual extension operations subsequently depend on request/reply delivery over the port.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/extensions/electron-main/extensionHostStarter.ts:323",
+            "Operation": "Construct the utility extension-host subprocess.",
+            "Cardinality": "One utility process per local-process affinity group, replacing one forked Node extension host.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One child_process.fork per group performed the same logical role.",
+            "CriticalPathEffect": "Required before the child can initialize and activate extensions."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/extensions/electron-main/extensionHostStarter.ts:350-353; src/vs/base/parts/ipc/electron-sandbox/ipc.mp.ts:acquirePort",
+            "Operation": "Create a MessageChannel and transfer one endpoint into the child and one into the requesting renderer.",
+            "Cardinality": "Two endpoint transfers and one channel per host startup, correlated by a nonce; not repeated for each extension.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One named-pipe listener/connection established the transport instead.",
+            "CriticalPathEffect": "The port acquisition gates transport handshake and host readiness."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/api/node/extensionHostProcess.ts:121-123; src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:454-457; src/vs/workbench/services/extensions/common/rpcProtocol.ts:_receiveRequest",
+            "Operation": "Post binary RPC messages through MessagePort structured serialization.",
+            "Cardinality": "One postMessage per logical protocol message, including separate acknowledgements and replies. The previous socket writer combined pending frames into a write per timer flush.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same logical RPC messages used framed PersistentProtocol socket traffic, with header allocation and concatenation in ProtocolWriter.",
+            "CriticalPathEffect": "Request/reply serialization and event delivery are on each extension operation's communication path."
+          }
+        ],
+        "ScalingInput": "One process and one MessageChannel per local affinity group. For Q uncancelled RPC requests, the RPC layer sends Q requests, Q acknowledgements, and Q replies, plus payload bytes; cancellation adds messages only when used.",
+        "EffectiveConcurrency": "Different hosts may initialize concurrently. Each endpoint handles its messages on its own event loop. Direct postMessage calls replace the named-pipe ProtocolWriter's timer-batched writes; there is no newly demonstrated subprocess creation per message.",
+        "CacheBehavior": "Host startup is memoized per object and activation events are cached per manager. A unique nonce matches the one startup port; no per-extension process or port acquisition occurs. General RPC messages are not deduplicated by this transport.",
+        "MechanismConfidence": "High confidence in transfer counts, message counts, endpoint ownership, and changed transport scheduling. Static evidence does not establish the net throughput cost of replacing socket framing/concatenation with MessagePort serialization.",
+        "MagnitudeUncertainty": "No transport benchmark or trace is available. The removed socket work and added MessagePort work have different costs, so neither a speedup nor a slowdown is inferred merely from their API names.",
+        "Verdict": "No separate serialization/throughput finding; the concrete utility-port lifecycle regression is accounted for in the restart scenario."
+      },
+      {
+        "Scenario": "Restart or stop a healthy extension host with VSCODE_USE_UTILITY_PROCESS enabled",
+        "CriticalPath": "restartExtensionHost() synchronously disposes old managers through stopExtensionHosts(), then starts replacements and awaits their readiness. Old-host cleanup is not awaited on the restart critical path, but must release the old transport/process.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:447-457 and _terminate",
+            "Operation": "Keep an active MessagePort without sending a termination message or closing it during disposal.",
+            "Cardinality": "One unclosed renderer endpoint per stopped utility host, growing by H per restart.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The shared terminate path sent MessageType.Terminate and disposed the named-pipe socket/protocol for every local host.",
+            "CriticalPathEffect": "Old cleanup is off the replacement-readiness path, allowing the leak to accumulate while restart appears complete."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/workbench/services/extensions/common/abstractExtensionService.ts:815-823,954-970; src/vs/platform/extensions/electron-main/extensionHostStarter.ts:createExtensionHost",
+            "Operation": "Create replacements while healthy predecessor utility hosts receive no shutdown signal.",
+            "Cardinality": "H replacement processes per restart as before, but up to R*H predecessor processes now remain live during the same window session.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Old hosts were asked to terminate and had a bounded process-cleanup fallback before/while replacements initialized.",
+            "CriticalPathEffect": "Predecessor resource usage persists in the background and competes with the active hosts."
+          }
+        ],
+        "ScalingInput": "R restarts multiplied by H utility-host affinity groups. Each restart creates H new IDs, processes, and ports; there is no deduplication across host generations.",
+        "EffectiveConcurrency": "Replacement hosts can run concurrently with all undisposed predecessors. No limiter or cleanup queue bounds those predecessors. The renderer and parent process remain alive, so parent-death watchdogs do not resolve this scenario.",
+        "CacheBehavior": "Replacements reuse the warm shell environment and registered extension descriptions, but each process initializes its own extension heap. The main-process host map removes entries only on exit; missing disposal does not invalidate or evict the live old hosts.",
+        "MechanismConfidence": "Very high: disposal only visits _toDispose, no utility-port cleanup is registered, and the child's two relevant shutdown triggers are terminate messages and port close. The full restart-to-dispose chain was inspected.",
+        "MagnitudeUncertainty": "Retained bytes and background CPU depend on activated extensions and restart frequency. The process-count growth does not depend on a faulty extension.",
+        "Verdict": "Reported the missing utility-port disposal as a medium-severity memory/process-lifetime regression."
+      },
+      {
+        "Scenario": "Restart an initialized but CPU-unresponsive extension host using the default named-pipe transport",
+        "CriticalPath": "The restart command disposes the old host and starts a replacement without waiting for child-side event handling. Closing the pipe and sending Terminate cannot interrupt a child whose JavaScript event loop never yields. An out-of-process kill must bound the abandoned work.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:500-509",
+            "Operation": "Send graceful Terminate and close/dispose the named-pipe transport.",
+            "Cardinality": "One graceful cleanup attempt per disposed connected host.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Graceful termination and transport disposal also occurred before the diff.",
+            "CriticalPathEffect": "Not awaited by restart; child-side callbacks cannot run in an endless JavaScript/nextTick loop."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:deleted base line 660 and deleted _cleanResources; src/vs/platform/extensions/electron-main/extensionHostStarter.ts:kill",
+            "Operation": "The delayed main-process kill of an abandoned host has been removed.",
+            "Cardinality": "Previously one kill attempt per disposed initialized host after ten seconds, or immediate cleanup after handshake rejection; now none on this disposal path.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "terminate() scheduled _cleanResources(), which crossed the starter IPC boundary and called ChildProcess.kill().",
+            "CriticalPathEffect": "The old timer was off the restart critical path and bounded background CPU/memory retention. Its removal makes that retention session-long."
+          }
+        ],
+        "ScalingInput": "One surviving CPU-bound process per restarted unresponsive affinity host; repeated restarts can accumulate additional CPU consumers and heaps.",
+        "EffectiveConcurrency": "The old stuck process runs concurrently with its replacement. The remaining six-second main-process exit wait is only invoked on application shutdown, not ordinary host restart. The native watchdog observes parent death, and that parent stays alive here.",
+        "CacheBehavior": "Warm shell and extension-registry caches accelerate replacement startup but do not terminate old processes. The old process remains in the main host map until it exits. No retry or cache policy supplies replacement cleanup.",
+        "MechanismConfidence": "Very high: the deleted fallback and absence of another per-disposal kill were checked, and the bootstrap explicitly documents endless-loop scenarios and the parent-only scope of its watchdog.",
+        "MagnitudeUncertainty": "How often extensions become CPU-bound is unknown. A reached endless loop establishes persistent CPU consumption; no benchmark duration or prevalence is assumed.",
+        "Verdict": "Reported the removed kill fallback as a high-severity CPU/process-lifetime regression, distinct from healthy utility hosts receiving no graceful cleanup at all."
+      },
+      {
+        "Scenario": "Application shutdown with one or several local extension hosts",
+        "CriticalPath": "Renderer shutdown disposes its local hosts. Main-process onWillShutdown joins _waitForAllExit(6000); lifecycle completion and app.quit wait for those joiners before the final state-service close.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:_terminate and _performNamedPipeHandshake",
+            "Operation": "Dispose renderer-side transport and request graceful child termination where a disposer exists.",
+            "Cardinality": "One attempt per connected named-pipe host; the utility path omits this cleanup as reported separately.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "All local hosts used a shared graceful terminate/socket-disposal path.",
+            "CriticalPathEffect": "Enables child exit before main's shutdown join completes."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/extensions/electron-main/extensionHostStarter.ts:56-58,155-160,265-277,389-401; src/vs/platform/lifecycle/electron-main/lifecycleMainService.ts:305-340",
+            "Operation": "Await process-exit events and kill hosts after the six-second limit.",
+            "Cardinality": "One wait/race per live map entry and at most one timeout kill per such entry, all concurrent.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same shutdown join and parallel six-second policy applied to forked hosts; the diff adds utility-host participation with proposed runtime exit notifications.",
+            "CriticalPathEffect": "This join delays final application shutdown; its upper bound is approximately six seconds regardless of host count, excluding other joiners."
+          }
+        ],
+        "ScalingInput": "H live hosts, including any abandoned generations retained by restart. Shutdown waits have a shared per-host six-second ceiling and are launched together, not six seconds multiplied by H.",
+        "EffectiveConcurrency": "_waitForAllExit constructs all host wait promises before Promises.settled. Each races onExit against its timer; timed-out hosts are killed independently.",
+        "CacheBehavior": "The main-process host map is lifecycle state, not a result cache; normal entries are disposed/deleted asynchronously after onExit. No cache eliminates waits for entries whose exit has not been observed.",
+        "MechanismConfidence": "High for shutdown reachability, the concurrent ceiling, and kill placement. The proposed Electron runtime's graceful-exit notification behavior cannot be independently established from repository code alone.",
+        "MagnitudeUncertainty": "PR metadata describes missing utility graceful-exit notifications, but that runtime behavior was not independently reproduced. No additional finding relies only on that observation, and no per-host multiplication of shutdown delay is claimed.",
+        "Verdict": "Shutdown was checked as a separate critical path. Its concrete cleanup deficiencies are covered by the submitted findings; no separate unsupported-runtime-event finding was submitted."
+      },
+      {
+        "Scenario": "Enable extension-host inspection on demand for debugging or profiling",
+        "CriticalPath": "ExtensionHostManager.getInspectPort(true) awaits LocalProcessExtensionHost.enableInspectPort(), which invokes the main-process inspector operation and waits for an inspect-port event or the existing one-second timeout. A previously known port returns immediately.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/common/extensionHostManager.ts:356-365; src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:enableInspectPort",
+            "Operation": "Ask the main process to enable inspection for an existing extension-host process.",
+            "Cardinality": "One call per attempt when the inspector port is not already known; zero when cached.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same service call, cached-port fast path, and one-second discovery wait existed.",
+            "CriticalPathEffect": "The requesting debug/profile workflow waits for this call and subsequent bounded port discovery."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/platform/extensions/electron-main/extensionHostStarter.ts:enableInspectPort implementations",
+            "Operation": "Enable the Node inspector through process._debugProcess or the non-Windows SIGUSR1 fallback.",
+            "Cardinality": "At most one inspector-enabling operation per service call; no new process is created.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same inspector-enabling mechanism targeted forked extension hosts; the diff copies it for utility hosts.",
+            "CriticalPathEffect": "Must run before an on-demand debugger can attach."
+          }
+        ],
+        "ScalingInput": "One service call per on-demand attempt without a known port. Configured startup debugging is covered by the bounded free-port search in the startup scenario.",
+        "EffectiveConcurrency": "An individual attempt is sequential: enable the inspector, then await event/timeout. No new loop, retry burst, or subprocess creation is present in this path.",
+        "CacheBehavior": "_inspectPort caches a known inspector port. The utility wrapper supplies Event.None for stdout/stderr, unlike the fork wrapper, so inspector-port discovery parity is uncertain; missing discovery alone is not treated as a performance finding.",
+        "MechanismConfidence": "High for the inspected call chain and existing timeout; no independently established new CPU, memory, or scaling mechanism beyond the reported lifecycle bugs.",
+        "MagnitudeUncertainty": "Runtime inspector notification behavior for the proposed utility API remains unmeasured.",
+        "Verdict": "No separate performance finding; avoid recasting inspector-discovery correctness/parity concerns as a performance regression."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all five changed files and every diff page against base 695e856c9ae05b315766a44613cdcb3ff688ead5. Submitted two distinct cleanup-lifecycle regressions: removed out-of-process kill fallback for unresponsive hosts, and missing utility-port disposal retaining healthy predecessor hosts. Traced startup, steady-state messaging, both restart cases, application shutdown, and inspection with grouped process cardinality, caches, boundary counts, and concurrency. No high-confidence regression-fix provenance signal was identified. Review remained read-only and static."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-22T17:56:12.314011153Z",
+    "CompletedAt": "2026-12-22T18:01:48.471731855Z",
+    "WallClockMilliseconds": 336157,
+    "ModelCalls": 14,
+    "InputTokens": 738041,
+    "OutputTokens": 14136,
+    "TotalTokens": 752177,
+    "ReasoningTokens": 6143,
+    "CacheReadTokens": 651432,
+    "CacheWriteTokens": 86567,
+    "APIDurationMilliseconds": 325707,
+    "ToolCalls": 64,
+    "NanoAIUnits": 42300470000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 651432,
+      "cache_write": 86567,
+      "input": 42,
+      "output": 14136
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

@@ -1,0 +1,260 @@
+{
+  "PullRequest": {
+    "Number": 354534,
+    "Title": "ipc: avoid cloning pooled Node buffers over MessagePorts",
+    "Body": "Fixes [#352058](https://github.com/microsoft/vscode/issues/352058)\r\n\r\nElectron clones the entire backing store of a typed array. A five-byte acknowledgement in [Node’s 64 KiB pool](https://github.com/nodejs/node/pull/63597) can therefore exceed [Mojo’s inline limit](https://github.com/chromium/chromium/blob/150.0.7871.250/mojo/public/cpp/base/big_buffer.h#L85) once serialized. A burst of replies can exhaust the renderer’s file descriptors on Linux, leaving the Extensions view empty or the extension host marked unresponsive.\r\n\r\nThe utility-process IPC server and local extension host now copy only partial views into an exact-sized array before posting. Full-length buffers pass through unchanged. The wire format and RPC timeouts are unchanged.\r\n\r\n### Evidence\r\n\r\nI tested matched copies of the Microsoft Linux builds in a Debian 13 GNOME Wayland VM. A 220 ms renderer task during startup made the timing repeatable; it did not drop messages. The patched copies used the compiled helper at the Node send sites, not a full product rebuild.\r\n\r\n| Build | Launches showing all 48 installed fixtures, before → after | Peak renderer FDs, before → after |\r\n| --- | --- | --- |\r\n| 1.149.0 | 0/4 → 4/4 | 1,024 → 140–146 |\r\n| Insiders 1.152.0 | 3/3 → 3/3 | 670–701 → 92–95 |\r\n\r\nThe Insiders workbench passed even before the change. [Chromium reduced the descriptor cost](https://github.com/chromium/chromium/commit/9cd55952384cae8c9b1739d0dd52c1c4ed8487cf), but a heavier standalone Electron 45 test still lost messages with pooled buffers and delivered all 1,150 with exact-sized arrays.\r\n\r\n[Recording, original trace analysis and manual verification steps](https://github.com/microsoft/vscode/issues/352058#issuecomment-7942443338)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354534",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "1c91914aed890a383db08033967cda600038c34a",
+    "HeadRef": "fix/linux-messageport-352058",
+    "HeadSHA": "c3e3b8d3976717e7befaa79cc18eeb33ab480c50",
+    "CreatedAt": "2026-12-22T08:03:39Z",
+    "UpdatedAt": "2026-12-22T13:40:38Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "linux",
+      "extension-host",
+      "electron",
+      "workbench-launch"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/base/parts/ipc/node/ipc.mp.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 41,
+      "BasePath": "src/vs/base/parts/ipc/node/ipc.mp.ts",
+      "BaseLine": 32,
+      "IntroducingPath": "src/vs/base/parts/ipc/node/ipc.mp.ts",
+      "IntroducingCommit": "7081e31858666b651845d5d08b0e177719280db9",
+      "MechanismFamily": "serialization-allocation",
+      "PerformanceCategory": "memory",
+      "Mechanism": "A small serialized utility-process response allocated from a Node buffer pool crossed the MessagePort boundary with the whole pool as its backing store. For M such messages with backing size P, cloning/queued backing allocations scale as M*P instead of the sum of actual message lengths.",
+      "Symptom": "Statically established oversized IPC cloning and queued backing-memory pressure during bursts of utility-process replies/events. The reported Linux descriptor-exhaustion symptom is Electron/platform-dependent and was not independently measured here.",
+      "FixedBehavior": "Each existing message is still posted once, but partial views are compacted to their visible byte length before structured cloning; full-backing-store views pass through without another allocation. This bounds cloned backing bytes by message size rather than Node pool size.",
+      "Evidence": "The deleted Protocol.send line posted message.buffer directly. ChannelServer.send in common/ipc.ts serializes each response/event through BufferWriter.buffer -\u003e VSBuffer.concat -\u003e VSBuffer.alloc, which uses Buffer.allocUnsafe in Node and can return a view into a much larger pool. MessagePort structured cloning includes that view's entire backing ArrayBuffer. The new helper at ipc.mp.ts:16-18 copies partial views into an exact-sized Uint8Array, and changed line 41 uses it before postMessage. The added test constructs a three-byte view into a 64 KiB backing buffer and asserts the resulting structured-cloned backing size is three bytes; a second test preserves identity for exact-sized buffers. Blame identifies the utility-process transport introduction at the deleted send line.",
+      "Confidence": 0.99
+    },
+    {
+      "FixedPath": "src/vs/workbench/api/node/extensionHostProcess.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 203,
+      "BasePath": "src/vs/workbench/api/node/extensionHostProcess.ts",
+      "BaseLine": 202,
+      "IntroducingPath": "src/vs/workbench/api/node/extensionHostProcess.ts",
+      "IntroducingCommit": "dfa06b84f820790649f7712dffbfac964b6e0d89",
+      "MechanismFamily": "serialization-allocation",
+      "PerformanceCategory": "memory",
+      "Mechanism": "Per-RPC acknowledgements and small replies were sent as views into Node allocation pools. MessagePort cloning copies each entire backing store, producing pool-sized serialization and queued backing-memory cost for every tiny message; no transport coalescing or global outstanding-request limit removes that multiplicity.",
+      "Symptom": "RPC bursts, including extension activation/startup traffic, unnecessarily clone pool-sized backing stores for five-byte acknowledgements and small replies. This directly amplifies transient memory/serialization pressure; Linux descriptor peaks and exact latency remain platform-dependent, unprofiled magnitude.",
+      "FixedBehavior": "The local extension-host transport compacts pooled/subarray-backed outbound messages before posting, reducing each five-byte acknowledgement's cloned backing store to five bytes while retaining the exact-sized fast path and existing request/acknowledgement/reply ordering.",
+      "Evidence": "The deleted local extension-host MessagePort send callback posted the original VSBuffer's underlying typed-array view. ExtensionHostMain constructs RPCProtocol on this protocol. RPCProtocol._receiveRequest sends one acknowledgement and one eventual reply per received request; MessageIO.serializeAcknowledged -\u003e MessageBuffer.alloc allocates a five-byte VSBuffer via Buffer.allocUnsafe. Such allocations can be pooled, so the former direct post cloned an entire backing pool for every acknowledgement and small reply. Changed extensionHostProcess.ts:203 now calls toMessagePortData, whose ipc.mp.ts:18 exact-size copy removes the unused pooled backing bytes. Both renderer and Node receivers already consume Uint8Array data through VSBuffer.wrap. Blame resolves the old callback to the commit introducing the utility-process extension host.",
+      "Confidence": 0.99
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "serialization-allocation",
+      "boundary-fanout",
+      "concurrency-burst",
+      "eager-work",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Local extension-host startup and Ready/Initialized handshake",
+        "CriticalPath": "The renderer starts the extension-host process and obtains its MessagePort; host Ready must arrive before initialization data is exchanged, followed by Initialized. The new helper executes synchronously immediately before the existing outbound posts.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts:445-446, _establishProtocol",
+            "Operation": "Start the local extension-host process after installing the port listener.",
+            "Cardinality": "Once per extension-host instance startup.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same extension-host start call preceded the same handshake.",
+            "CriticalPathEffect": "Existing prerequisite to the handshake; the helper does not start or restart a process."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/extensionHostProcess.ts:203 and connectToRenderer",
+            "Operation": "Post Ready and Initialized over the established MessagePort.",
+            "Cardinality": "Two host-to-renderer handshake posts per startup.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same messages were posted once each, directly using message.buffer and potentially cloning an entire Node pool.",
+            "CriticalPathEffect": "Delivery gates initialization progress; partial pooled views now cross with exact-sized backing stores."
+          }
+        ],
+        "ScalingInput": "One process launch and two host-to-renderer handshake messages per local extension-host startup, not per installed extension.",
+        "EffectiveConcurrency": "The handshake remains ordered; each helper call and post executes synchronously on the host JavaScript thread. Independent host instances retain their existing parallelism.",
+        "CacheBehavior": "No new cache or retained state. The helper is independent of cold/warm startup and reuses an already exact-sized typed array; only partial views allocate a temporary exact-sized copy.",
+        "MechanismConfidence": "High: both handshake sends, the selected MessagePort branch, the helper, and renderer Uint8Array consumption are directly traced.",
+        "MagnitudeUncertainty": "No Electron startup timings or descriptor measurements were independently obtained. Module import and tiny-message copy costs were inspected statically.",
+        "Verdict": "No actionable introduced regression. The diff changes backing-store size, not launch count, handshake count, ordering, or timeouts."
+      },
+      {
+        "Scenario": "Bursts of local extension-host RPC requests, acknowledgements, and replies",
+        "CriticalPath": "ExtensionHostMain creates RPCProtocol using the returned transport. RPCProtocol._receiveRequest invokes the handler, posts an acknowledgement, and posts a reply when its promise settles. Renderer pending RPCs depend on reply delivery; acknowledgement delivery feeds responsiveness tracking.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/services/extensions/common/rpcProtocol.ts:378-390, MessageIO.serializeAcknowledged and serializeReplyOK/Err; src/vs/base/parts/ipc/node/ipc.mp.ts:16-18",
+            "Operation": "Serialize RPC messages and compact partial typed-array views before structured cloning.",
+            "Cardinality": "One helper invocation per outbound RPC message; one new copy of its visible bytes only when backing size exceeds message length.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "RPC serialization was identical, but no compaction preceded cloning the entire backing store.",
+            "CriticalPathEffect": "Compaction is synchronous before posting; subsequent structured cloning no longer includes unused backing-pool bytes."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/extensionHostProcess.ts:203",
+            "Operation": "Post each RPC acknowledgement, reply, or host-originated request to the renderer.",
+            "Cardinality": "Two outbound posts per received request, unchanged; there is no new per-extension or per-argument fan-out.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same number of posts directly carried message.buffer, including pooled backing storage.",
+            "CriticalPathEffect": "Existing message delivery remains necessary for pending RPC progress; oversized backing-store cloning is removed."
+          }
+        ],
+        "ScalingInput": "For R renderer-originated RPC requests, the host emits R acknowledgements and R eventual replies, plus separately initiated host requests. Five-byte acknowledgements are allocated through VSBuffer.alloc -\u003e Buffer.allocUnsafe and can share larger backing pools.",
+        "EffectiveConcurrency": "Handlers may settle concurrently; synchronous sends execute on the host event loop and messages queue in the existing port. No new limiter, timer, buffering, batching, or global concurrency change is introduced.",
+        "CacheBehavior": "The helper has no cache, map, or lifecycle retention. RPC proxy caching does not coalesce method calls. Cold and warm calls get the same backing-size check; full-sized allocations pass through unchanged.",
+        "MechanismConfidence": "High: the five-byte allocation, one acknowledgement plus one reply per request, direct transport wiring, and exact-size copy are all visible in the inspected code.",
+        "MagnitudeUncertainty": "Actual burst sizes, pool sizes, Electron shared-memory thresholds, and platform-specific descriptor costs vary. The cloned-byte reduction is statically established; no benchmark numbers are claimed.",
+        "Verdict": "No introduced regression. This fixes pool-sized serialization/allocation amplification; its two historical transport introduction sites were recorded through report_regression_fix."
+      },
+      {
+        "Scenario": "Shared-process channel response delivery, including installed-extension enumeration",
+        "CriticalPath": "The shared process registers ExtensionManagementChannel on the utility-process server. getInstalled awaits the existing service and returns the extension array; ChannelServer serializes the completed result and posts it before the renderer call resolves. The changed helper runs after service work, not inside enumeration.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:373-387, ChannelServer.send; src/vs/base/common/buffer.ts:113-132, VSBuffer.concat; src/vs/base/parts/ipc/node/ipc.mp.ts:18",
+            "Operation": "Build the serialized response buffer and compact it only if its typed-array view does not span its backing store.",
+            "Cardinality": "One serialization and at most one compaction per response/event, independent of how many extensions are in the returned array.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same BufferWriter/VSBuffer.concat serialization ran, followed by direct posting without compaction.",
+            "CriticalPathEffect": "Existing serialization remains before response delivery. Large exact-backed outputs bypass compaction; pooled small outputs shed unused backing bytes."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/base/parts/ipc/node/ipc.mp.ts:40-41, Protocol.send",
+            "Operation": "Post the complete channel response or event to the connected client.",
+            "Cardinality": "One post per response or emitted event per subscribed connection; unchanged grouping.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same single response was posted, potentially cloning unused pooled backing storage.",
+            "CriticalPathEffect": "Response delivery remains on the renderer request's critical path."
+          }
+        ],
+        "ScalingInput": "One reply per channel call. A getInstalled result containing N extensions remains one serialized response, not N IPC posts. Payload bytes grow with the result; independent calls and subscriptions determine message count.",
+        "EffectiveConcurrency": "Existing channel calls can be outstanding concurrently and replies follow promise settlement; the helper introduces no new async work or fan-out. Each post is issued synchronously on the utility-process event loop.",
+        "CacheBehavior": "No caching of extensions or service results is added, removed, or invalidated. Service cache hits and misses both enter the same existing response path. The helper retains no message after returning and has an identity fast path for exact-sized backing stores.",
+        "MechanismConfidence": "High: channel registration, the grouped getInstalled call, ChannelServer serialization, allocation provenance, and changed send are traced.",
+        "MagnitudeUncertainty": "Extension counts, response sizes, and upstream service cache hit rates vary. Upstream service I/O is outside the changed send path and its scheduling is unchanged; runtime performance was not measured.",
+        "Verdict": "No actionable regression: result cardinality does not become boundary-call cardinality, and the added bounded copy removes larger cloned backing storage for pooled messages."
+      },
+      {
+        "Scenario": "Continuous utility-process terminal output, watcher notifications, and other utility-service events",
+        "CriticalPath": "PtyService forwards buffered process data through its registered proxy channel; watcherMain registers UniversalWatcher through the same server. ChannelServer serializes emitted events and the changed Protocol.send posts them before consumers can display terminal output or process file-change notifications. Agent-host and local-transcription entry points also register this server; their upstream work is not moved into the helper.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/terminal/node/ptyHostMain.ts:87-93; src/vs/platform/files/node/watcher/watcherMain.ts:20-21; src/vs/base/parts/ipc/node/ipc.mp.ts:41",
+            "Operation": "Send serialized utility-service events through the existing MessagePort protocol.",
+            "Cardinality": "One post per serialized event per subscribed connection; terminal data is already grouped by terminal and flush window.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The identical grouped events were sent through the same port without compacting partial backing stores.",
+            "CriticalPathEffect": "Existing IPC delivery gates consumer updates; the helper does not add process launches, watcher operations, filesystem reads, or network requests."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:475-486, ChannelServer.onEventListen/sendResponse; src/vs/base/parts/ipc/node/ipc.mp.ts:18",
+            "Operation": "Compact a serialized event buffer before MessagePort structured cloning when its backing store is larger than its visible bytes.",
+            "Cardinality": "At most one visible-byte copy per already-emitted event; exact-backed messages are returned unchanged.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "There was no compaction copy, but each partial view caused the entire backing store to be cloned.",
+            "CriticalPathEffect": "Synchronous on the utility-process send path, offset by cloning only actual payload bytes rather than the whole backing allocation."
+          }
+        ],
+        "ScalingInput": "TerminalDataBufferer batches data per terminal with a default 5 ms flush, so transport cardinality follows emitted terminal batches, not characters or raw chunks. Watcher cardinality follows emitted change batches and subscriptions, not one new operation per watched file. Other utility channels retain their existing response/event grouping.",
+        "EffectiveConcurrency": "Per-terminal 5 ms buffering remains independent across terminals. Utility-process sends remain synchronous and serialized by each event loop, with existing MessagePort queues; no increased aggregate producer concurrency or lost coalescing is introduced.",
+        "CacheBehavior": "The helper adds no retention, cache, listener, or cleanup responsibility. Existing per-terminal batching maps and watcher ownership are untouched. Cold and warm event sends behave identically except for backing-store shape.",
+        "MechanismConfidence": "High for unchanged batching, message count, server reachability, and absence of retained state; the code does not substantiate a new throughput or memory regression.",
+        "MagnitudeUncertainty": "Event rates, subscriber counts, payload sizes, and number of utility processes vary. No throughput profile was collected; arbitrary near-full subviews could require an extra copy, but the inspected channel serializers allocate complete output buffers and do not establish a realistic large-message regression.",
+        "Verdict": "No reportable regression. Existing grouping is preserved, large exact-sized serialized buffers retain the fast path, and small pooled events avoid oversized clones."
+      },
+      {
+        "Scenario": "Socket and named-pipe extension-host fallback transports",
+        "CriticalPath": "The non-MessagePort branches still receive an existing transferred socket or create a named-pipe connection and then construct PersistentProtocol. None calls the new helper.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/node/extensionHostProcess.ts:217-299, _createExtHostProtocol socket branch",
+            "Operation": "Request and receive the existing IPC socket and construct or reconnect PersistentProtocol.",
+            "Cardinality": "Initial socket handoff once per connection, then existing reconnection behavior; unchanged by the diff.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same process.send readiness request, socket handoff, and PersistentProtocol setup occurred.",
+            "CriticalPathEffect": "Connection establishment is still required before protocol progress."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/api/node/extensionHostProcess.ts:303-315, _createExtHostProtocol named-pipe branch",
+            "Operation": "Connect to the configured local IPC pipe with net.createConnection.",
+            "Cardinality": "One connection attempt per invocation of this branch, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same connection and protocol construction ran without the new helper, as they still do.",
+            "CriticalPathEffect": "Existing prerequisite to the PersistentProtocol transport becoming ready."
+          }
+        ],
+        "ScalingInput": "One existing initial connection per host, with existing reconnection handling for transferred sockets; message volume remains governed by PersistentProtocol.",
+        "EffectiveConcurrency": "Existing socket establishment and reconnection scheduling are preserved. No new concurrent connection, filesystem operation, or subprocess is started by importing the helper module.",
+        "CacheBehavior": "No transport cache, reconnection state, timers, or cleanup is changed. The new module import defines the helper/server but does not instantiate a server or open a boundary on these branches.",
+        "MechanismConfidence": "High: branch selection and helper call placement exclude both fallback branches.",
+        "MagnitudeUncertainty": "The marginal module-evaluation cost is unmeasured; inspected top-level code does not establish a meaningful new startup mechanism or external operation.",
+        "Verdict": "No introduced fallback-transport performance regression."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across the full three-file inventory and every diff page. Traced both changed MessagePort send sites, serialization/allocation provenance, renderer consumption, handshake and RPC cardinality, shared-process grouped replies, and utility-service event batching. No high-confidence diff-introduced performance finding qualified. Recorded two concrete serialization/allocation regression fixes with base-line blame provenance. Static read-only review; no runtime measurements claimed."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-22T17:51:16.141125739Z",
+    "CompletedAt": "2026-12-22T17:56:06.204268644Z",
+    "WallClockMilliseconds": 290063,
+    "ModelCalls": 10,
+    "InputTokens": 329621,
+    "OutputTokens": 7966,
+    "TotalTokens": 337587,
+    "ReasoningTokens": 2554,
+    "CacheReadTokens": 276009,
+    "CacheWriteTokens": 53582,
+    "APIDurationMilliseconds": 191998,
+    "ToolCalls": 43,
+    "NanoAIUnits": 24127590000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 276009,
+      "cache_write": 53582,
+      "input": 30,
+      "output": 7966
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
