@@ -1,0 +1,179 @@
+{
+  "PullRequest": {
+    "Number": 354615,
+    "Title": "editor: Measure character widths without wrapping font samples",
+    "Body": "Fixes #313035\r\n\r\nAfter a display change, the editor clears cached font measurements. Measuring each distinct font used to create a line break and an inline span for every sample. At high zoom, 256 repetitions could wrap inside the fixed 50,000 px container, making the reported character width too small.\r\n\r\nThis uses one `max-content` block per sample in a clipped, non-wrapping container. It keeps the same 256 repetitions, font styling and non-breaking space substitution. The cache and display-change delay are unchanged.\r\n\r\n### Evidence\r\n\r\nI reproduced the sampled stack by clearing the font cache with live editor configurations in a Linux x64 Code OSS renderer (Electron 45.8.2). Chromium already batches layout reads within a font. The change reduces work per font, not the number of cache invalidations.\r\n\r\n| Font configurations in rotation | Main (`25119fd268a`) | Patched | Reduction |\r\n| ---: | ---: | ---: | ---: |\r\n| 1 | 1.135 ms | 1.077 ms | 5.1% |\r\n| 6 | 1.142 ms | 1.054 ms | 7.7% |\r\n| 24 | 1.156 ms | 1.067 ms | 7.7% |\r\n\r\nTimes are per `readCharWidths` call, with 48 paired batches per workload across three renderer windows. These are not end-to-end display-change timings. I did not test a physical monitor switch on Windows or macOS.\r\n\r\nAcross 35,640 comparisons (12 font-family settings, 11 size/spacing combinations, ligatures on and off, 45 probes and three zoom levels), all 372 differences were cases where the original sample wrapped. The patch matched an independent unwrapped reference in all 372 cases. For example, a fullwidth `ｍ` at 200 px measured 195.3125 px before and 200 px after.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354615",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "25119fd268a19c2bac50d914986572ce5d4aaa5d",
+    "HeadRef": "fix/editor-font-measurement-313035",
+    "HeadSHA": "f1d532b3d49da2dbc9ffa1510c75c0a34d5fb5dd",
+    "CreatedAt": "2026-12-23T05:11:34Z",
+    "UpdatedAt": "2026-12-23T12:37:17Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "perf",
+      "font-rendering",
+      "editor-rendering"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "synchronous-ui-work",
+      "serialization-allocation",
+      "repeated-work",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "missing-coalescing"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Workbench startup and first editor construction, with or without persisted font measurements",
+        "CriticalPath": "Workbench.renderWorkbench restores and warms the font cache before creating workbench parts. A missing font key synchronously runs readFontInfo -\u003e readCharWidths -\u003e DOM attachment -\u003e offsetWidth reads -\u003e removal before construction continues.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/browser/workbench.ts:restoreFontInfo",
+            "Operation": "Read the persisted font-info string and JSON.parse it; the storage get delegates to an in-memory cache.",
+            "Cardinality": "One stored-string read and at most one parse per workbench startup, proportional to saved font entries.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical storage-cache lookup, parsing, restoration, and cache warm-up.",
+            "CriticalPathEffect": "Runs before workbench parts are created; unchanged by this PR."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/editor/browser/config/charWidthReader.ts:DomCharWidthReader.read and _readFromDomElements",
+            "Operation": "Attach the sample subtree, synchronously obtain browser layout widths, and remove the subtree.",
+            "Cardinality": "One subtree attachment/removal and 41 or 45 offsetWidth calls per font-key miss. All DOM writes precede width reads, with no writes interleaved between reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same measurement frequency and read ordering, using one br plus one span per probe. The change uses one block per probe, reducing sample elements without increasing probe text or read count.",
+            "CriticalPathEffect": "Blocks the cold font lookup and therefore initial rendering; warm lookups do not cross this boundary."
+          }
+        ],
+        "ScalingInput": "Distinct font-configuration/window keys, not editor or document count. Each miss creates 41 probes with ligatures disabled or 45 enabled, retaining 256 repetitions per probe.",
+        "EffectiveConcurrency": "Measurement is synchronous and serialized on the renderer thread. The first caller populates the shared per-window font cache before subsequent callers execute.",
+        "CacheBehavior": "Matching restored or live entries bypass DOM measurement. Restored untrusted entries are served initially and evicted after the existing five-second timer; failed measurements also remain cached until existing eviction. Keys and all eviction behavior are unchanged.",
+        "MechanismConfidence": "High confidence in the traced synchronous call path, fixed probe cardinality, unchanged cache behavior, and reduced DOM element count.",
+        "MagnitudeUncertainty": "No independent browser timing was obtained; intrinsic-sizing costs vary by browser and font. PR timing claims were not treated as independently established results.",
+        "Verdict": "No high-confidence regression: work remains on its existing cold path, with unchanged text volume and geometry-read frequency and fewer temporary elements."
+      },
+      {
+        "Scenario": "Editor font changes and high editor zoom, including bold, italic, fullwidth, and ligature probes",
+        "CriticalPath": "Editor configuration updates or EditorZoom events synchronously recompute options and obtain font measurements before publishing computed configuration.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other",
+            "Location": "src/vs/editor/browser/config/editorConfiguration.ts:_computeOptions -\u003e src/vs/editor/browser/config/charWidthReader.ts:DomCharWidthReader.read",
+            "Operation": "Browser font layout and geometry reads for a newly selected font configuration.",
+            "Cardinality": "One measurement batch per distinct uncached key, containing 41 or 45 probes and unchanged 256-fold repetition.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Used the same synchronous lookup and samples inside a fixed 50,000-pixel container, where sufficiently wide samples could wrap. The new clipped, preformatted max-content blocks prevent that wrapping.",
+            "CriticalPathEffect": "Cold font selection/zoom waits for measurement; existing-key selection does not."
+          }
+        ],
+        "ScalingInput": "One measurement per newly encountered font/window key; many editors sharing a key reuse its first result. Each measurement has the same 41 or 45 fixed-length probes as before.",
+        "EffectiveConcurrency": "Synchronous renderer execution; no new tasks, async fan-out, or parallel measurements are introduced.",
+        "CacheBehavior": "Font size, font family, weight, feature/variation settings, pixel ratio, line height, and letter spacing remain in the cache key. Reusing an existing key is a warm hit.",
+        "MechanismConfidence": "High confidence that the diff changes sample layout rather than measurement frequency, text size, or cache invalidation.",
+        "MagnitudeUncertainty": "The exact CPU tradeoff between intrinsic block sizing and inline layout is browser-dependent; no code evidence establishes an increase in work sufficient to report.",
+        "Verdict": "No high-confidence performance regression. The added high-zoom test is bounded, test-only, and disposes its reference element and measurement owner."
+      },
+      {
+        "Scenario": "Display changes or explicit Monaco remeasureFonts with multiple live editors",
+        "CriticalPath": "Native display events reach the renderer; the existing delayed callback clears font caches and synchronously notifies editor configurations. Each distinct live font key must be remeasured before its configuration recomputation returns. Explicit remeasureFonts invokes the same invalidation directly.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/native/common/nativeHostService.ts:NativeHostService proxy and src/vs/platform/native/electron-main/nativeHostMainService.ts:onDidChangeDisplay",
+            "Operation": "Deliver the main-process native display-change event through the existing nativeHost service channel.",
+            "Cardinality": "Per debounced native display event/subscribed renderer, independent of editor or font-probe count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same main-process debounce, IPC event subscription, and renderer delay.",
+            "CriticalPathEffect": "Precedes the existing deferred invalidation; measurement adds no IPC requests."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/workbench/contrib/codeEditor/electron-browser/displayChangeRemeasureFonts.ts -\u003e FontMeasurementsImpl.clearAllFontInfos -\u003e DomCharWidthReader.read",
+            "Operation": "Rebuild and synchronously lay out font sample subtrees after cache invalidation.",
+            "Cardinality": "One measurement per distinct requested font/window key per invalidation, with 41 or 45 probes per measurement.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical invalidation and measurement cardinality, with two sample elements rather than one per probe.",
+            "CriticalPathEffect": "Runs when the delayed invalidation fires and blocks configuration recomputation as before."
+          }
+        ],
+        "ScalingInput": "Distinct font/window keys among listeners, not one full measurement for every editor. Native screen events are already debounced for 100 ms and renderer invalidation uses the unchanged 2,000 ms ThrottledDelayer.",
+        "EffectiveConcurrency": "Native events are coalesced before the renderer invalidation. Font reads within the invalidation notification are synchronous and serialized, with no new concurrency burst.",
+        "CacheBehavior": "A completed invalidation clears entries; the first listener for each key repopulates it synchronously, and remaining same-key listeners hit the cache. Subsequent reads remain warm until another existing invalidation.",
+        "MechanismConfidence": "High confidence from the native debounce, renderer delayer, synchronous event subscribers, and font-cache lookup implementation.",
+        "MagnitudeUncertainty": "Real monitor-switch timings and the distribution of distinct active fonts were not measured; neither uncertainty changes the established unchanged scheduling and cardinality.",
+        "Verdict": "No high-confidence regression: the diff neither increases invalidations nor defeats coalescing or shared-key caching."
+      },
+      {
+        "Scenario": "Notebook consumers, auxiliary windows, and repeated warm configuration reads",
+        "CriticalPath": "Notebook font generation and output line-height computation synchronously request shared font information. An auxiliary window performs its own first measurement; repeated same-key accesses return cached values.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other",
+            "Location": "src/vs/workbench/contrib/notebook/browser/notebookEditorWidget.ts:_generateFontInfo; notebookOptions.ts:_computeOutputLineHeight; notebookOutputEditor.ts:createFontInfo -\u003e readCharWidths",
+            "Operation": "Perform browser font layout only when the shared target-window font key is absent.",
+            "Cardinality": "At most one measurement batch per requested uncached font/window key, rather than per notebook cell or output; zero sample DOM work for warm reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same consumers reached the same cache and layout boundary with identical grouping. Window lifecycle and local/shared caching were unchanged.",
+            "CriticalPathEffect": "A cold lookup delays its synchronous caller. No subprocess, filesystem, database, network, or webview IPC call is added by the changed measurement helper."
+          }
+        ],
+        "ScalingInput": "Distinct font keys per live window. Notebook cell count does not itself multiply actual sample construction for a shared key.",
+        "EffectiveConcurrency": "Same-thread synchronous reads provide implicit same-key reuse after the first lookup. Separate renderer windows have independent existing execution and caches.",
+        "CacheBehavior": "FontMeasurements maintains per-window caches, notebook output editors also retain their local FontInfo, and unregistering a window deletes its shared cache. Temporary sample DOM and reader references are released immediately after each successful measurement, unchanged by the diff.",
+        "MechanismConfidence": "High confidence in shared-key deduplication, per-window ownership, immediate temporary-DOM cleanup, and absence of added explicit external I/O.",
+        "MagnitudeUncertainty": "Large notebook/window configurations were not profiled; actual misses depend on font diversity rather than cell count.",
+        "Verdict": "No diff-introduced retention, boundary fan-out, or repeated warm-cache measurement found."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over both changed files and all diff pages against base 25119fd268a19c2bac50d914986572ce5d4aaa5d. Traced startup, font/zoom changes, display invalidation, notebook consumers, and auxiliary-window lifecycle. No high-confidence actionable performance regression found. The DOM simplification is not independently established as fixing a historical performance regression, so no regression-fix provenance was submitted. Static review only; runtime timing claims were not independently reproduced."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T16:40:58.026485639Z",
+    "CompletedAt": "2026-12-23T16:43:33.191815636Z",
+    "WallClockMilliseconds": 155165,
+    "ModelCalls": 8,
+    "InputTokens": 216689,
+    "OutputTokens": 4903,
+    "TotalTokens": 221592,
+    "ReasoningTokens": 1604,
+    "CacheReadTokens": 175912,
+    "CacheWriteTokens": 40753,
+    "APIDurationMilliseconds": 118658,
+    "ToolCalls": 32,
+    "NanoAIUnits": 16855170000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 175912,
+      "cache_write": 40753,
+      "input": 24,
+      "output": 4903
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
