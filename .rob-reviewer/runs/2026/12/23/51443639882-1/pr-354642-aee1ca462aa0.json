@@ -1,0 +1,292 @@
+{
+  "PullRequest": {
+    "Number": 354642,
+    "Title": "workers: Send localized messages before importing the worker module",
+    "Body": "The first editor worker used to embed the entire localization catalog (~1.9 MB) in the bootstrap script. The renderer had to stringify the catalog and build a blob, and the worker had to parse it as JavaScript before it could load the editor module.\r\n\r\nSend the catalog as the first message instead. The bootstrap reads it once, before importing the worker module. The existing ready signal still gates application messages. Workers supplied directly by callers don't go through this bootstrap.\r\n\r\n### Measurements\r\n\r\nI compared the two versions of the worker service with the same packaged editor worker on Linux. Each browser ran the baseline first, then the candidate. These are medians from ten fresh workers per version after two warmups, in milliseconds.\r\n\r\n| Browser | Synchronous creation | Creation to first `$ping` response |\r\n| --- | ---: | ---: |\r\n| Chromium | 22.6 → 6.25 | 115.75 → 50.8 |\r\n| Firefox | 31 → 6 | 175.5 → 90 |\r\n\r\nThe browser check also verified that the worker saw the expected language and every catalog entry at import time, including a Unicode sentinel, and that the first application message arrived intact. Empty and undefined catalogs worked too. These are worker measurements, not an estimate of total VS Code startup savings.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354642",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "a94910fe617121cba40255d76018fe9c6aa9d100",
+    "HeadRef": "perf/linux-worker-nls-startup",
+    "HeadSHA": "aee1ca462aa002352596d74e6fcb9646574f56df",
+    "CreatedAt": "2026-12-23T09:26:24Z",
+    "UpdatedAt": "2026-12-23T20:31:15Z",
+    "MergedAt": null,
+    "Labels": [
+      "perf",
+      "perf-startup",
+      "nls"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 108,
+      "BasePath": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts",
+      "BaseLine": 108,
+      "IntroducingPath": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts",
+      "IntroducingCommit": "32b7a94b600974f95828ed11f70b5bd2b77d0c0c",
+      "MechanismFamily": "serialization-allocation",
+      "PerformanceCategory": "startup",
+      "Mechanism": "Each descriptor-created worker synchronously serialized the full resident localization catalog into generated JavaScript on its creator thread, copied it into bootstrap source/Blob storage, and required the worker to parse that source before importing its application module. Cost scaled with total catalog bytes multiplied by worker creations, not documents or individual RPCs.",
+      "Symptom": "Strong static evidence of catalog-sized synchronous renderer work and extra worker startup parsing on the critical path to the first editor-worker RPC; repeated for later worker recreation and short-lived workers. No timings were independently measured during this read-only review.",
+      "FixedBehavior": "Passes the existing catalog through one structured-cloned worker message per newly bootstrapped worker, removing catalog JSON stringification, catalog-sized generated source/Blob construction, and JavaScript parsing of the embedded catalog. Catalog transfer remains proportional to its size; existing worker reuse, readiness ordering, and disposal are preserved.",
+      "Evidence": "The deleted base line 108 interpolated JSON.stringify(getNLSMessages()) into the bootstrap JavaScript. getNLSMessages() returns the resident global string array (src/vs/nls.ts:6-8), documented in src/typings/vscode-globals-nls.d.ts:23-30 as all localized messages under src/vs. _createWorker synchronously built and joined that source and created its Blob before constructing the worker. EditorWorkerClient._getOrCreateWorker (editorWorkerService.ts:504-509) reaches this path, and _getProxy awaits $ping before workerWithSyncedResources can proceed. New line 108 awaits a one-shot message before the existing import; line 135 sends the catalog once. WebWorker.postMessage still waits for the ready promise, and the protocol still gates RPC on $initialize. blame_base_line returned the supplied introducing commit and originPath for the removed line.",
+      "Confidence": 0.97
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "serialization-allocation",
+      "synchronous-ui-work",
+      "boundary-fanout",
+      "repeated-work",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "First use and reuse of editor features, notebook diffs, and output-link detection through descriptor-created workers.",
+        "CriticalPath": "_createWorker builds a bootstrap Blob and constructs the worker. The worker now receives NLS before importing its module, then sends the existing ready signal. WebWorker queues application messages until readiness, and WebWorkerClient gates RPC on $initialize. Editor features additionally await $ping and model synchronization; output links await workspace-folder initialization.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "other",
+            "Location": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts:_createWorker/createBlobWorker",
+            "Operation": "Construct a module Worker from a Blob URL.",
+            "Cardinality": "One worker per actual client creation; unchanged by document or cell count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Constructed the same worker after building a catalog-sized JavaScript bootstrap.",
+            "CriticalPathEffect": "Worker startup must finish before the first worker-backed result."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts:initializeESMWorker, line 135",
+            "Operation": "Structured-clone the entire localization array in the first worker message.",
+            "Cardinality": "Exactly one catalog message per bootstrapped worker, with payload proportional to total catalog bytes.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No separate NLS message; transferred the same catalog embedded in the worker's bootstrap script.",
+            "CriticalPathEffect": "Delivery precedes module import. It replaces JSON stringification, catalog-sized generated source/Blob work, and parsing of that catalog as JavaScript."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts:getWorkerBootstrapUrl, line 116",
+            "Operation": "Import the selected worker entry module and its dependency graph; packaged desktop resources use the corresponding resource loader.",
+            "Cardinality": "One entry-module import per worker, with dependency requests governed by bundling and browser/resource caches.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Imported the same entry module and dependencies after executing the generated catalog assignment.",
+            "CriticalPathEffect": "Must complete before the existing ready notification; now follows NLS message delivery instead of parsing the embedded NLS literal."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts:WebWorker.postMessage; src/vs/base/common/worker/webWorker.ts:WebWorkerClient",
+            "Operation": "Ready notification, initialization handshake, model synchronization, and feature RPC.",
+            "Cardinality": "One ready notification and $initialize exchange per worker; subsequent synchronization/RPC multiplicity remains tied to requested resources and edits.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same gates, initialization messages, and model/feature RPCs.",
+            "CriticalPathEffect": "Existing readiness and initialization gates remain in place; no additional round trip is added to warm requests."
+          }
+        ],
+        "ScalingInput": "One full resident localization array per actual worker creation, not per model, notebook cell, output line, or RPC. Editor, notebook, and output clients each reuse their worker; editor idle/no-model shutdown and output's three-minute idle/workspace-change disposal can cause later recreation.",
+        "EffectiveConcurrency": "Creator-side bootstrap work and postMessage serialization execute synchronously per creation. Separate workers may initialize concurrently without a new global limiter. Each worker has one startup barrier; concurrent callers share the stored worker client. The once-only NLS listener is removed on delivery, Blob URLs are revoked on readiness/failure as before, and client disposal still terminates resolved workers.",
+        "CacheBehavior": "getNLSMessages reads an already-resident global without filesystem or network work. Reused workers do not receive another catalog. Recreated workers repeat the transfer even with warm browser module caches, just as they previously repeated source embedding. No new retry or negative-cache behavior is introduced.",
+        "MechanismConfidence": "High: complete diff and client/protocol/bootstrap paths establish a once-per-worker replacement of embedded source with a message, without increased worker or RPC multiplicity.",
+        "MagnitudeUncertainty": "Catalog size, browser cloning/parsing costs, module cache state, and frequency of idle recreation determine savings. No independent timing measurements were made.",
+        "Verdict": "No reportable regression. The removed synchronous serialization/source-parsing mechanism is a concrete performance fix and was recorded with base-line blame provenance."
+      },
+      {
+        "Scenario": "Background TextMate tokenization of multiple open models.",
+        "CriticalPath": "The shared worker startup barrier precedes $init. Grammar-factory loading and grammar availability gate background token generation, rather than ordinary editor input itself.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/textMate/browser/backgroundTokenization/threadedBackgroundTokenizerFactory.ts:_createWorkerProxy; src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts:135",
+            "Operation": "Create the shared worker, send its one NLS catalog, then perform $init and tokenization/model IPC.",
+            "Cardinality": "One new catalog message per worker lifetime; existing $init once per worker and model/token updates as before.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Same shared-worker and model IPC cardinality, but catalog was carried in generated bootstrap source.",
+            "CriticalPathEffect": "Catalog precedes worker import/readiness; existing initialization precedes background token results."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/services/textMate/browser/backgroundTokenization/worker/textMateTokenizationWorker.worker.ts:_getTextMateLib/_loadTMGrammarFactory",
+            "Operation": "Load the existing TextMate implementation and, on the Oniguruma path, its implementation plus onig.wasm, then initialize WASM.",
+            "Cardinality": "One cached TextMate library promise per worker; existing grammar-factory initialization loads the applicable runtime/WASM resources.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same runtime selection, imports, WASM fetch, and initialization.",
+            "CriticalPathEffect": "Background grammar/token generation awaits these resources; the PR changes only their preceding bootstrap transport."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/textMate/browser/backgroundTokenization/worker/textMateTokenizationWorker.worker.ts:_loadTMGrammarFactory; threadedBackgroundTokenizerFactory.ts:$readFile",
+            "Operation": "Read referenced grammar resources through the existing host channel and extension resource loader.",
+            "Cardinality": "According to requested grammars and their dependencies, with existing per-language grammar promise caching.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same host callback, resource reads, and grammar caching.",
+            "CriticalPathEffect": "Required grammar reads gate tokenization for the affected language."
+          }
+        ],
+        "ScalingInput": "One worker and catalog transfer per factory lifetime or grammar-definition reset; many model controllers share it. Grammar loading scales with requested languages and referenced grammar resources, not with NLS entries.",
+        "EffectiveConcurrency": "Models share the factory's in-flight worker promise. Grammar/model work can proceed asynchronously within the existing worker; the diff adds no worker per model and no new resource-loading fan-out.",
+        "CacheBehavior": "_workerProxyPromise coalesces startup. _textMateLib and the per-language grammar promise cache reuse loaded resources. Grammar-definition changes dispose/reset the worker and its caches as before; browser resource caches may remain warm.",
+        "MechanismConfidence": "High: startup coalescing, worker reset, library/grammar caches, and host resource callbacks were inspected.",
+        "MagnitudeUncertainty": "Runtime choice, installed grammars, remote extension resources, and cache state determine duration; no evidence of increased calls.",
+        "Verdict": "No reportable regression: one bounded startup message replaces the catalog literal; tokenizer lifecycle and downstream expensive work are unchanged."
+      },
+      {
+        "Scenario": "Automatic language detection when a filename does not already identify the language.",
+        "CriticalPath": "Filename guessing can bypass the worker. Otherwise worker readiness and model synchronization precede detection; the selected neural/history resolver may then load its models before returning a language.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/languageDetection/browser/languageDetectionWorkerServiceImpl.ts:_getOrCreateLanguageDetectionWorker/detectLanguage; webWorkerServiceImpl.ts:135",
+            "Operation": "One NLS startup message followed by existing model synchronization, detection RPC, and host callbacks.",
+            "Cardinality": "One new catalog message per retained worker; existing detection requests and cached language-ID callbacks retain their prior multiplicity.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The catalog was embedded once per worker; detection/model/host IPC was otherwise the same.",
+            "CriticalPathEffect": "Startup gates the first detection; reused-worker requests bypass startup."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/services/languageDetection/browser/languageDetectionWebWorker.ts:getModelOperations/getRegexpModel",
+            "Operation": "Import the existing neural/regexp implementation and load neural model JSON and weights through existing loader callbacks.",
+            "Cardinality": "According to the selected resolver and existing cached models; normal successful reuse does not recreate ModelOperations or the regexp model. External library-internal fetch scheduling was not inspected.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same imports, model loaders, failure flags, and cached model objects.",
+            "CriticalPathEffect": "First relevant detection awaits model resources; subsequent requests reuse existing model state."
+          }
+        ],
+        "ScalingInput": "One retained worker per language-detection client, one catalog transfer at creation, detection samples capped at 10,000 characters, and existing host language-ID lookups cached by model ID.",
+        "EffectiveConcurrency": "Calls share the stored worker; existing asynchronous model loading behavior is unchanged. No new global limiter, per-resource queue, or retry loop is introduced.",
+        "CacheBehavior": "The client stores its worker. Neural ModelOperations and the regexp model are retained after loading; existing _loadFailed/_regexpLoadFailed flags suppress subsequent failed model loads. Module/browser caches are unchanged. The diff adds no per-detection catalog transfer.",
+        "MechanismConfidence": "High for unchanged client reuse, transport, explicit fetch callbacks, and resolver placement; no claim is made about external library-internal timings.",
+        "MagnitudeUncertainty": "Model resource availability, external library scheduling, browser caches, and how often detection is needed determine latency; none are changed here.",
+        "Verdict": "No reportable regression. No new per-document catalog work or model-download fan-out."
+      },
+      {
+        "Scenario": "Browser local-file workspace file search and text search.",
+        "CriticalPath": "Queries obtain directory handles and await worker initialization before folder search RPCs execute. Folder enumeration, applicable file reads, and result aggregation then determine search completion.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/search/browser/searchService.ts:_getOrCreateWorker/fileSearch; webWorkerServiceImpl.ts:135",
+            "Operation": "Send NLS once at worker startup and dispatch existing directory-search requests/results.",
+            "Cardinality": "One additional catalog message per shared worker, not per folder or file; existing search RPCs remain per folder query.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Same shared worker and per-folder search messages, with NLS embedded in its bootstrap.",
+            "CriticalPathEffect": "Startup gates first worker execution; folder searches retain their existing parallel dispatch."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/services/search/worker/localFileSearch.ts:walkFolderQuery/processDirectory/processFile",
+            "Operation": "Enumerate File System Access directory handles, inspect ignore files, and read eligible file contents for text search.",
+            "Cardinality": "Existing enumeration per visited directory, up to two ignore-file lookups per applicable directory, and content reads for eligible text-search files.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same directory traversal, reads, result limits, cancellation, and overlapping work.",
+            "CriticalPathEffect": "These asynchronous operations remain on search completion's critical path after worker initialization."
+          }
+        ],
+        "ScalingInput": "One shared search worker and one NLS startup transfer, regardless of folder or file count. Existing folder RPCs scale with query.folderQueries; directory enumeration/ignore-file reads scale with visited directories, and text reads with eligible files.",
+        "EffectiveConcurrency": "Folder queries use Promise.all against the same worker. Existing directory traversal and text-read promises may overlap; no new worker-per-folder behavior, limiter change, or filesystem parallelism is introduced.",
+        "CacheBehavior": "_getOrCreateWorker stores the worker. Repeated searches do not resend NLS. Worker module browser caches can be cold or warm independently of existing filesystem/query state; no search-cache policy changes.",
+        "MechanismConfidence": "High: shared-worker creation, per-folder Promise.all, and worker filesystem operations were inspected.",
+        "MagnitudeUncertainty": "Folder size, filesystem latency, cancellation, and result limits dominate large searches; the PR does not change those costs.",
+        "Verdict": "No reportable regression: startup transfer cardinality is one per worker, not one per searched resource."
+      },
+      {
+        "Scenario": "Short-lived image-to-PNG encoding and CPU-profile analysis workers.",
+        "CriticalPath": "Each invocation creates a worker and awaits its operation; image encoding then awaits OffscreenCanvas PNG conversion and buffer extraction, while profile analysis awaits CPU processing and its reply. Worker disposal remains in finally blocks.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/mediaPreview/browser/imageViewer.ts:encodeInWorker; src/vs/platform/profiling/electron-browser/profileAnalysisWorkerService.ts:_withWorker; webWorkerServiceImpl.ts:135",
+            "Operation": "Create the invocation's worker, send one NLS catalog, exchange the existing image/profile request and result, and terminate the worker.",
+            "Cardinality": "One worker and one new catalog message per invocation; same operation RPC and result cardinality as before.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Same worker-per-invocation lifecycle and payload RPCs, with full catalog stringify/Blob embedding/parsing per invocation.",
+            "CriticalPathEffect": "Worker bootstrap and operation reply are required for completion. Profile analysis need not block normal editor input, but its own promise awaits completion."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/workbench/contrib/mediaPreview/browser/imageEncoderWorker.ts:$encodePng",
+            "Operation": "Draw the supplied bitmap, encode PNG with OffscreenCanvas.convertToBlob, and extract its ArrayBuffer.",
+            "Cardinality": "One encoding and output-buffer extraction per encoding invocation, proportional to image dimensions/output size.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same image processing, bitmap cleanup, and output-buffer operation.",
+            "CriticalPathEffect": "Encoding and extraction gate the image result after startup."
+          }
+        ],
+        "ScalingInput": "One worker/catalog transfer per encoding or profile-analysis invocation. Independent concurrent invocations create independent workers, as before. Image cost scales with pixels; analysis cost scales with profile data, without changing catalog-transfer count within an invocation.",
+        "EffectiveConcurrency": "No new global limiter or coalescing. Existing simultaneous invocations can overlap worker execution, while synchronous creation/postMessage work runs on the creator thread. Finally-based termination is unchanged.",
+        "CacheBehavior": "No worker reuse in these helpers, before or after the diff. Warm module/resource caches may reduce imports, but every invocation still needs a catalog copy; the PR replaces each prior stringify/generated-source parse with a structured clone.",
+        "MechanismConfidence": "High: both per-operation creation/finally-disposal paths and image worker processing were inspected.",
+        "MagnitudeUncertainty": "Invocation frequency, overlap, catalog size, image dimensions, and profile size determine aggregate resource use. No new concurrency amplification was found.",
+        "Verdict": "No reportable regression. Existing repeated worker creation remains, but its catalog source-generation overhead is removed rather than amplified."
+      },
+      {
+        "Scenario": "Monaco/caller-supplied Worker or Promise\u003cWorker\u003e integrations.",
+        "CriticalPath": "Existing caller-provided worker readiness and protocol initialization govern progress. The changed bootstrap and NLS-message initialization are bypassed.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/webWorker/browser/webWorkerServiceImpl.ts:createWorkerClient; src/vs/editor/standalone/browser/services/standaloneWebWorkerService.ts:_createWorker; src/vs/base/common/worker/webWorker.ts:WebWorkerClient",
+            "Operation": "Wrap supplied workers and perform existing protocol initialization/application messages.",
+            "Cardinality": "Existing initialization per client and subsequent RPCs; no added catalog message or service-created bootstrap worker.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same bypass for direct Worker/Promise arguments and non-undefined MonacoEnvironment.getWorker results. Monaco getWorkerUrl instead uses the changed descriptor bootstrap covered by the other scenarios.",
+            "CriticalPathEffect": "Same supplied-worker promise and protocol gates as before."
+          }
+        ],
+        "ScalingInput": "Supplied worker/client count and existing application RPCs; zero NLS bootstrap messages from this service on these paths.",
+        "EffectiveConcurrency": "Existing caller provisioning and WebWorkerClient initialization behavior are unchanged.",
+        "CacheBehavior": "Caller owns worker provisioning. Direct Worker/Promise inputs and MonacoEnvironment.getWorker retain their existing bypass behavior; no new cache or retry logic.",
+        "MechanismConfidence": "High: the unchanged direct-input branch and standalone override both return before changed bootstrap initialization.",
+        "MagnitudeUncertainty": "External worker implementations were not inspected, but this diff does not enter their provisioning path.",
+        "Verdict": "No reportable regression: caller-provided workers are unaffected."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over the sole changed file, all four hunks, and the complete changed-file inventory. Traced startup ordering, one-shot NLS transfer, reusable and short-lived worker ownership, protocol gates, and relevant resource boundaries. No high-confidence diff-introduced performance regressions found. Recorded one concrete serialization/allocation startup regression fix with base-line blame provenance. Conclusions are from read-only static analysis, not independent browser profiling."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T21:36:46.815590458Z",
+    "CompletedAt": "2026-12-23T21:40:22.552164783Z",
+    "WallClockMilliseconds": 215736,
+    "ModelCalls": 9,
+    "InputTokens": 285681,
+    "OutputTokens": 7413,
+    "TotalTokens": 293094,
+    "ReasoningTokens": 1708,
+    "CacheReadTokens": 230327,
+    "CacheWriteTokens": 55327,
+    "APIDurationMilliseconds": 173026,
+    "ToolCalls": 41,
+    "NanoAIUnits": 23553420000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 230327,
+      "cache_write": 55327,
+      "input": 27,
+      "output": 7413
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

@@ -1,0 +1,252 @@
+{
+  "PullRequest": {
+    "Number": 354658,
+    "Title": "Workbench: start backup discovery earlier during desktop startup",
+    "Body": "The first editor must check for unsaved work before loading the file on disk. The backup service starts that check eagerly, but by then synchronous workbench startup can hold up the first filesystem request. With a backup present, discovery needs several round trips to enumerate the root and scheme directories.\r\n\r\nStart the existing scan as soon as the desktop user-data provider is registered, alongside configuration and storage initialization. The backup service consumes the pending result once, only for the same file service and backup root. Editors still await discovery, backups still take precedence, and reinitialization scans again.\r\n\r\n### Local startup measurements\r\n\r\nLinux x64, optimized desktop renderer built from `9679c5893a9` with and without this change, in the same Insiders 1.152.0 host. The desktop `vscode-perf` runner opened the VS Code checkout and `package.json` with extensions and GPU acceleration disabled. Each series used a separate profile. All launches were sequential, with no CPU or trace recording in the timed runs. Times are `code/didStartMain` to `code/didStartWorkbench` in ms. Each cell shows before → after.\r\n\r\n| Scenario | Fastest of 10 | Median of 9 warm launches |\r\n| --- | ---: | ---: |\r\n| Unsaved edit to the full `package.json` | 2,486 → 2,301 | 2,495 → 2,338 |\r\n| Small unsaved JSON backup | 2,472 → 2,262 | 2,492 → 2,310 |\r\n| No backup (standard scenario) | 2,401 → 2,382 | 2,439 → 2,422 |\r\n| Full edit, with [#354653](https://github.com/microsoft/vscode/pull/354653) on both sides | 2,465 → 2,303 | 2,497 → 2,319 |\r\n| No backup, with the decoder change on both sides | 2,279 → 2,275 | 2,304 → 2,308 |\r\n\r\nWith the full edit, the median from `willRestoreEditors` to `didStartWorkbench` fell from 909 to 725 ms. Separate traces confirmed the first editor restored the unsaved backup rather than reading the file on disk. The small changes with no backup are within run-to-run variation. The decoder change is not part of this PR.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354658",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "002aecd5bc3f324bce031159354771df65489185",
+    "HeadRef": "perf/linux-startup-backup-scan",
+    "HeadSHA": "f32c1af9d917b07599b14d51d4419074070a28bf",
+    "CreatedAt": "2026-12-23T12:22:44Z",
+    "UpdatedAt": "2026-12-23T20:28:42Z",
+    "MergedAt": null,
+    "Labels": [
+      "workbench-hot-exit",
+      "perf",
+      "perf-startup"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/electron-browser/desktop.main.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 296,
+      "BasePath": "src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts",
+      "BaseLine": 32,
+      "IntroducingPath": "src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts",
+      "IntroducingCommit": "4dde01fe34f41e1b15a7d60275238dd325e69d56",
+      "MechanismFamily": "synchronous-ui-work",
+      "PerformanceCategory": "startup",
+      "Mechanism": "Discovery began only when the backup service was constructed during synchronous workbench startup. Its initial provider await deferred the first filesystem IPC until that synchronous task completed, leaving the root stat/readdir and subsequent scheme-directory stat/readdir stages on the first editor's backup-check critical path.",
+      "Symptom": "The first restored text editor cannot load either its unsaved backup or its on-disk file until discovery completes. Even one populated scheme requires four dependent IPC stages if none have run before the editor needs the result; delaying their issuance increases editor-restoration latency.",
+      "FixedBehavior": "Starts the existing asynchronous discovery immediately after the user-data filesystem provider is registered, overlapping its dependent IPC/filesystem stages with configuration and storage startup. The constructor consumes the same-file-service, same-root promise once; later initialization rescans normally, preserving the original scan cardinality.",
+      "Evidence": "Before the diff, WorkingCopyBackupsModel.create constructed the model and awaited model.resolve at base line 32; its production entry was WorkingCopyBackupServiceImpl.doInitialize during NativeWorkingCopyBackupService construction. DesktopMain.open calls Workbench.startup only after awaiting desktop configuration/storage initialization. Workbench.startup synchronously constructs contributions, renders, lays out, and begins restoration. FileService.doResolveFile awaits withProvider before issuing provider.stat, so discovery started within that synchronous startup cannot issue its first filesystem IPC until startup yields. TextFileEditorModel.doResolve awaits resolveFromBackup before resolving a new model from disk, and WorkingCopyBackupServiceImpl.resolve awaits the discovery ready promise. The added desktop.main.ts:296 call starts that same discovery before configuration/storage initialization yields; common/workingCopyBackupService.ts:37-41 consumes its promise once rather than issuing another scan. The added test at workingCopyBackupService.test.ts:833-855 asserts one root scan and a fresh scan after reinitialization. This is static call-path evidence, not an independently measured timing result.",
+      "Confidence": 0.92
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "boundary-fanout",
+      "repeated-work",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "unbounded-retention",
+      "concurrency-burst",
+      "serialization-allocation",
+      "synchronous-ui-work"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Desktop startup restoring an editor with an unsaved backup",
+        "CriticalPath": "DesktopMain.initServices starts discovery without awaiting it, then awaits configuration, storage, and keyboard initialization. A new text editor still awaits backup-service readiness before reading either backup content or its original file. Discovery now overlaps the earlier initialization instead of beginning during synchronous Workbench.startup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/files/common/fileService.ts:209-280; src/vs/platform/files/common/diskFileSystemProviderClient.ts:81-90",
+            "Operation": "Resolve the backup root and scheme directories through main-process stat and readdir calls.",
+            "Cardinality": "For existing ordinary directories, 2 × (1 + S) calls per scan, not per backup or editor. Responses and renderer-side entry conversion scale with B plus the root entries.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Exactly the same directory discovery and IPC count began later, during backup-service construction.",
+            "CriticalPathEffect": "The first editor awaits completion, but the calls can now progress during configuration/storage initialization."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/files/node/diskFileSystemProvider.ts:87-163",
+            "Operation": "Perform filesystem metadata reads and directory enumeration behind the main-process provider.",
+            "Cardinality": "One provider stat and readdir per discovered directory; symbolic links can require additional existing metadata reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same filesystem operations and entry processing, with less opportunity to overlap earlier startup.",
+            "CriticalPathEffect": "Root enumeration must finish before the concurrent scheme enumerations; slow storage affects the shared readiness promise."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts:505-524; src/vs/platform/files/common/fileService.ts:601-655",
+            "Operation": "Validate and stream a known editor backup through the local filesystem provider.",
+            "Cardinality": "Existing metadata validation and one streaming request for each backup actually resolved; streamed bytes scale with those backups' content sizes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same readiness gate, per-resource ordering, content read, and decoding already applied.",
+            "CriticalPathEffect": "Runs after shared discovery and remains on the corresponding editor's content-restoration path."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/services/configuration/browser/configuration.ts:327-347,839-841; src/vs/workbench/electron-browser/desktop.main.ts:324-354",
+            "Operation": "Read user, folder, and workspace configuration through the registered filesystem providers.",
+            "Cardinality": "Existing reads scale with configuration resources and workspace folders, not backup entries. Remote configuration paths remain independently managed.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same initialization and read counts ran before backup discovery started.",
+            "CriticalPathEffect": "Configuration initialization is awaited before constructing the workbench; it now overlaps local backup discovery."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageService.ts:122-130; src/vs/platform/storage/common/storageIpc.ts:91-96; src/vs/workbench/services/keybinding/electron-browser/nativeKeyboardLayoutService.ts:73-85",
+            "Operation": "Fetch storage snapshots and the native keyboard layout from the main process.",
+            "Cardinality": "Ordinarily three storage getItems calls with default-profile sharing, four with separate profile storage, plus one keyboard-layout request. Sessions windows can perform the existing fallback-storage fetch.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical calls and sharing, without simultaneous backup discovery.",
+            "CriticalPathEffect": "These existing initializers are awaited before Workbench.startup and now overlap the backup scan; keyboard initialization is coalesced by its initialization promise."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/storage/electron-main/storageIpc.ts:130-143,205-224",
+            "Operation": "Ensure each requested main-process storage scope is initialized before returning its cached items.",
+            "Cardinality": "Once per requested scope, with existing main-process storage reuse; no relationship to B or E is introduced.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same storage initialization and snapshot serialization occurred before workbench construction.",
+            "CriticalPathEffect": "Part of the existing storage-initialization gate. The change does not add a dependency on backup discovery."
+          }
+        ],
+        "ScalingInput": "S distinct scheme directories, B backup entries across those directories, E newly restored editor models, F configuration files, and three ordinary default-profile storage scopes or four with a distinct profile.",
+        "EffectiveConcurrency": "One discovery promise per desktop file service is consumed by the initial matching-root service construction. Root stat precedes root readdir; the S scheme-directory resolves then run concurrently, each issuing stat before readdir. There is no new per-editor scan or global scan limiter. Backup-content operations retain the existing per-resource ResourceQueue.",
+        "CacheBehavior": "The WeakMap is keyed by file-service identity and checked against the backup URI. Matching construction deletes the entry and adopts the pending or completed promise. Cold and filesystem-warm launches perform the same logical discovery calls; warm filesystem state changes duration, not cardinality. The model stores backup URIs and metadata, not content.",
+        "MechanismConfidence": "High: the preload call, one-shot matching-promise adoption, filesystem IPC forwarding, and first-editor readiness dependency are explicit in the inspected code.",
+        "MagnitudeUncertainty": "No timings were independently measured. Benefits and contention depend on filesystem latency, directory sizes, and available overlap with configuration/storage startup.",
+        "Verdict": "No reportable regression. Discovery cardinality, content-loading frequency, and retained model size are unchanged; the diff advances existing asynchronous work and avoids a duplicate initial scan. The concrete removed startup delay was recorded through report_regression_fix."
+      },
+      {
+        "Scenario": "Desktop startup with no backups, an absent backup directory, or no configured backup path",
+        "CriticalPath": "When a backup path exists, new editors still wait for the shared discovery result before falling back to their original files. Without a configured path, preload does nothing and the existing in-memory implementation remains in use. Configuration/storage/keyboard initialization retains the startup gate described above.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts:31-83; src/vs/platform/files/common/diskFileSystemProviderClient.ts:81-90",
+            "Operation": "Check a configured root through filesystem stat and, when present and empty, readdir.",
+            "Cardinality": "One failed stat for a missing root; two calls for an existing empty root; zero without a backup path. E lookups do not multiply this count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same calls and empty-model behavior, initiated during service construction.",
+            "CriticalPathEffect": "Remains a shared prerequisite for deciding that editors should load original files, but begins earlier."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/textfile/common/textFileEditorModel.ts:321-338; src/vs/platform/files/common/fileService.ts:601-655",
+            "Operation": "Load original file content after a negative backup lookup.",
+            "Cardinality": "Existing file-content reads for editor models that require disk content; no backup-content reads for negative lookups.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same backup-first ordering and original-file loading applied.",
+            "CriticalPathEffect": "Original-file loading still follows the backup check. There is no added await or duplicated read."
+          }
+        ],
+        "ScalingInput": "One backup root and E editor lookups. A missing root ends at its stat; an existing empty root requires stat and readdir. No backup path produces zero discovery calls.",
+        "EffectiveConcurrency": "At most one initial scan for the desktop file service. All editor lookups share its readiness; an empty or failed scan does not cause per-editor retry.",
+        "CacheBehavior": "Successful empty discovery and discovery errors both produce the existing empty model. The preloaded result is adopted once, so negative results are not retried on construction or every editor lookup. Later explicit reinitialization rescans. An unconsumed entry is limited to one per weakly held file-service key.",
+        "MechanismConfidence": "High: the native backup-root guard, error-to-empty model behavior, shared readiness, and one-shot cache consumption are directly visible.",
+        "MagnitudeUncertainty": "On slow storage, the earlier root check can contend with existing startup reads; its call count is unchanged and the inspected code establishes no realistic amplified fan-out or new serialization bottleneck.",
+        "Verdict": "No reportable regression. The change does not turn negative discovery into repeated work or add discovery to windows without a backup path."
+      },
+      {
+        "Scenario": "Deferred recovery of backups not already represented by restored editors",
+        "CriticalPath": "WorkingCopyBackupTracker.resolveBackupsToRestore still waits for LifecyclePhase.Restored before calling getBackups. Identifier reads therefore remain off the initial restoration critical path. Recovery then awaits identifiers, editor creation, and required content resolution as before.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/workingCopy/common/workingCopyBackupTracker.ts:343-350; src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts:426-496; src/vs/platform/files/common/fileService.ts:584-596,721-748",
+            "Operation": "Read each backup to extract its identifier and metadata preamble.",
+            "Cardinality": "B logical file reads with existing metadata validation. The native unbuffered path reads file content before applying the requested length in the renderer, so physical bytes can scale with total backup sizes rather than just preamble length; that behavior predates this diff.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical per-backup reads, byte behavior, and post-restoration gate.",
+            "CriticalPathEffect": "Still starts only after LifecyclePhase.Restored; earlier discovery does not move these reads into initial startup."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/workingCopy/common/workingCopyBackupTracker.ts:356-420; src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts:505-524",
+            "Operation": "Resolve backup content for recovery editors that need loading.",
+            "Cardinality": "Existing recovery-editor subset, with visible editors excluded from redundant explicit resolution by the tracker.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same editor-selection logic, per-resource ordering, and content operations.",
+            "CriticalPathEffect": "On the deferred recovery path, not newly awaited by DesktopMain.initServices."
+          }
+        ],
+        "ScalingInput": "B discovered backups and their total content bytes, followed by the subset requiring additional editor restoration.",
+        "EffectiveConcurrency": "Existing getBackups uses Promise.all across B backups, with ResourceQueue serialization only for operations on the same backup URI. Different backups remain concurrent; there is no new global limit or increased request multiplicity.",
+        "CacheBehavior": "This path shares the initialized backup model with editor restoration. Discovery caches known URIs, not complete content. Metadata updates, identifier reads, and recovery scheduling are unchanged; no second directory scan is added.",
+        "MechanismConfidence": "High: the lifecycle wait, Promise.all, per-resource queue, and native read behavior were inspected directly.",
+        "MagnitudeUncertainty": "Large backup collections can already create substantial deferred I/O, but the diff changes neither their cardinality nor their scheduling gate.",
+        "Verdict": "No introduced performance issue. Existing content-read costs are not caused or materially amplified by preloading the directory model."
+      },
+      {
+        "Scenario": "Backup-service reinitialization after a workspace transition or an explicit same-root rescan",
+        "CriticalPath": "The existing workspace-transition path migrates storage before reinitializing the backup service. Reinitialization creates a fresh discovery promise; subsequent backup reads and mutations wait on that readiness exactly as before. The initial preload is not reused indefinitely.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/workingCopy/common/workingCopyBackupService.ts:35-83,258-273; src/vs/workbench/services/workspaces/electron-browser/workspaceEditingService.ts:219-233",
+            "Operation": "Rescan the destination backup root through stat/readdir after reinitialization.",
+            "Cardinality": "The existing 2 × (1 + S) metadata calls for an ordinary populated destination, with URI processing proportional to discovered entries. A deliberately mismatched unused preload can finish its separate old-root scan, but normal desktop construction supplies the same environment-derived root.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Every reinitialization already rescanned the destination. The initial-only cache preserves that behavior.",
+            "CriticalPathEffect": "Subsequent backup operations await the new readiness promise, as before."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/storage/common/storageService.ts:189-202; src/vs/workbench/services/workspaces/electron-browser/workspaceEditingService.ts:219-225",
+            "Operation": "Close the old workspace storage and initialize the new storage before reinitializing backups.",
+            "Cardinality": "Existing workspace-switch storage operations once per transition; no added storage request per backup or scheme.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical storage-switch ordering and boundary operations.",
+            "CriticalPathEffect": "Still precedes reinitialization in the transition caller. Preload does not alter this ordering."
+          }
+        ],
+        "ScalingInput": "Number of explicit reinitializations and scheme directories/backup entries in each destination root; not the number of editor lookups.",
+        "EffectiveConcurrency": "After initial consumption, each explicit reinitialization performs the existing root-first, then parallel-per-scheme discovery. Existing backup mutations keep per-resource ordering, and the workspace transition continues to defer mutations through its transition promise.",
+        "CacheBehavior": "The preload entry is deleted on the first create call. A root mismatch also discards it and scans the requested root; a different file-service identity cannot adopt it. The added tests cover a different root and a same-root rescan after deleting a backup. There is no accumulated static collection of historical models.",
+        "MechanismConfidence": "High for ordinary transitions: initial cache deletion and unconditional later model construction are explicit, with focused tests covering rescan and root mismatch.",
+        "MagnitudeUncertainty": "Exceptional overlapping or mismatched initializations can leave an already-started scan running, but no production caller newly loops preload or changes the root between preload and initial construction.",
+        "Verdict": "No reportable regression. The added cache is one-shot and service/root-scoped, preserving transition rescans without retaining historical models."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all four changed files and all diff pages. No high-confidence diff-introduced performance regressions qualified for report_finding. Recorded one concrete startup-delay fix with base-line blame provenance. Review was read-only and static; submitted timing claims were not independently reproduced."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T21:45:47.090376341Z",
+    "CompletedAt": "2026-12-23T21:51:07.611656701Z",
+    "WallClockMilliseconds": 320521,
+    "ModelCalls": 17,
+    "InputTokens": 909385,
+    "OutputTokens": 10923,
+    "TotalTokens": 920308,
+    "ReasoningTokens": 4156,
+    "CacheReadTokens": 825991,
+    "CacheWriteTokens": 83343,
+    "APIDurationMilliseconds": 233127,
+    "ToolCalls": 75,
+    "NanoAIUnits": 40028860000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 825991,
+      "cache_write": 83343,
+      "input": 51,
+      "output": 10923
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
