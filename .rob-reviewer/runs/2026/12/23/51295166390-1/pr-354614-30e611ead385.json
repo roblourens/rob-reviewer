@@ -1,0 +1,176 @@
+{
+  "PullRequest": {
+    "Number": 354614,
+    "Title": "editor: Update interval bounds while inserting decorations",
+    "Body": "Fixes #187442\r\n\r\nInserting a decoration walked down the interval tree to find its position, then walked back up to recompute each ancestor's maximum end. When extensions submit ranges in document order, each new range can extend the maximum all the way to the root.\r\n\r\nInsertion can only increase a subtree's maximum. This change updates it on the way down, subtracting the accumulated edit delta to compare endpoints in the current node's coordinates. Rotations still recompute the bounds of the nodes they move. Deletion still uses the upward walk because a maximum can decrease.\r\n\r\n### Evidence\r\n\r\nThe Linux Code OSS renderer profile reproduced `setDecorationsByType → _deltaDecorationsImpl → rbTreeInsert`, matching the deeper stack in [the duplicate report](https://github.com/microsoft/vscode/issues/187444). With 30,000 synthetic ranges in document order:\r\n\r\n| Median operation | Main (`25119fd268a`) | Patched | Reduction |\r\n| --- | ---: | ---: | ---: |\r\n| Tree insertion with preallocated nodes | 8.6 ms | 5.9 ms | 31% |\r\n| First decoration application | 51.6 ms | 48.6 ms | 6% |\r\n| Refresh of the same decorations | 29.2 ms | 24.9 ms | 15% |\r\n\r\nFive paired renderer runs on Electron 45.8.2, alternating build order, with two warm-ups and nine measured operations per case. Editor times exclude extension execution, RPC and painting. Reverse and shuffled ranges showed little consistent change. The original sample doesn't establish the order or size of the triggering batch.\r\n\r\n### Validation\r\n\r\n[Reproduction and verification steps](https://github.com/microsoft/vscode/issues/187442#issuecomment-7979655027)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354614",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "25119fd268a19c2bac50d914986572ce5d4aaa5d",
+    "HeadRef": "fix/decoration-tree-insert-187442",
+    "HeadSHA": "30e611ead385f89111f06f7a7c4b6e92fccd8872",
+    "CreatedAt": "2026-12-23T04:41:53Z",
+    "UpdatedAt": "2026-12-23T04:46:28Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "editor-core",
+      "perf"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/editor/common/model/intervalTree.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 935,
+      "BasePath": "src/vs/editor/common/model/intervalTree.ts",
+      "BaseLine": 883,
+      "IntroducingPath": "src/vs/editor/common/model/intervalTree.ts",
+      "IntroducingCommit": "a324329559cb6a40bce3cbd12d1488224d682001",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "cpu",
+      "Mechanism": "Repeated ancestor traversal and child-maximum recomputation after the insertion search: increasing endpoints force an additional O(log n) walk for each insertion, totaling O(N log N) redundant ancestor visits across a large ordered batch.",
+      "Symptom": "Statically established extra synchronous renderer CPU work delays completion of large decoration applications and refreshes before deferred events can be emitted. No timing measurements were independently obtained.",
+      "FixedBehavior": "Maintain each ancestor's maximum during the existing insertion descent using the incoming absolute endpoint minus the accumulated coordinate delta, eliminating the separate upward traversal on insertion without adding allocations or boundary calls. Deletion retains upward recomputation because maxima can decrease.",
+      "Evidence": "The deleted base line 883 calls recomputeMaxEndWalkToRoot(newNode.parent) immediately after treeInsert. That helper (current lines 1261-1274) recomputes each ancestor from its children and stops only when its maximum is unchanged. For document-ordered disjoint ranges with increasing endpoints, every ancestor's maximum increases, so each non-root insertion performs a second full height-sized traversal. CodeEditorWidget.setDecorationsByType/Fast passes the whole batch to TextModel._deltaDecorationsImpl, whose synchronous loop calls _decorationsTree.insert at line 2062; deferred decoration emission completes only afterward. Added lines 934-937 update those same maxima during the already-required descent. Both rotations retain their local recomputations. Blame of the removed call returns a324329559cb6a40bce3cbd12d1488224d682001 and the same origin path.",
+      "Confidence": 0.95
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "synchronous-ui-work",
+      "cache-lifecycle"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "First application of a large extension decoration batch to an already loaded text editor, including document-ordered, reverse, and shuffled ranges.",
+        "CriticalPath": "ExtHostTextEditor.setDecorations sends the batch through MainThreadEditors and MainThreadTextEditor to CodeEditorWidget.setDecorationsByType/Fast, then TextModel._deltaDecorationsImpl synchronously inserts every range before deferred decoration events complete. The changed work executes on the renderer thread, not in background work.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostTextEditor.ts:532-565; src/vs/workbench/api/browser/mainThreadEditors.ts:304-323",
+            "Operation": "$trySetDecorations or $trySetDecorationsFast transfers a complete decoration batch to the renderer.",
+            "Cardinality": "One extension-host-to-main-thread RPC containing N ranges per setDecorations invocation, not N RPCs. The fast form sends 4N numbers; the options form sends the range/options batch.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Exactly the same one-batch RPC and payload cardinality; the diff changes only in-memory interval-tree maintenance after delivery.",
+            "CriticalPathEffect": "Delivery precedes synchronous model mutation; MainThreadEditors resolves its result after the mutation returns. The extension's public setDecorations API itself returns void."
+          }
+        ],
+        "ScalingInput": "N incoming decorations and the number M already in the selected tree. Each decoration is routed to exactly one of three trees, not inserted into all three. Thousands to tens of thousands of ranges are a plausible large batch. Balanced-tree insertion remains O(log(M+N)) per range.",
+        "EffectiveConcurrency": "One RPC per non-no-op API invocation. A caller can issue multiple invocations, but each renderer-side batch and all its tree insertions execute serially without awaits. There is no newly introduced task fan-out or concurrency.",
+        "CacheBehavior": "Cold application allocates the same IntervalNodes and resolves/registers the same decoration types as before. Warm decoration subtype registrations are reused. The extension skips empty calls when its per-type set records no existing decorations. No insertion cache, negative-cache behavior, or ownership changes are introduced.",
+        "MechanismConfidence": "High: inspected both complete diff pages, tree insertion and balancing, the batch loop, and both extension API routes. Increasing endpoints provably forced the removed upward walk through every ancestor; no boundary or allocation count increases.",
+        "MagnitudeUncertainty": "Actual batch sizes, endpoint distributions, and renderer timings were not measured. Reverse/shuffled inputs may previously have stopped the upward maximum walk early; the new scalar checks occur within the already-required descent, so that tradeoff alone does not establish a meaningful regression.",
+        "Verdict": "No reportable regression. The change eliminates a redundant traversal for increasing endpoints and preserves balanced-tree depth, batching, and boundary-call count. Recorded the concrete removed mechanism separately as an internal regression-fix signal."
+      },
+      {
+        "Scenario": "Refreshing an existing nonempty decoration batch, including submitting the same ranges again.",
+        "CriticalPath": "The existing decoration IDs reach _deltaDecorationsImpl, which serially deletes old nodes, resets/reuses nodes, and reinserts each new decoration before completing deferred emission.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostTextEditor.ts:532-565; src/vs/editor/common/model/textModel.ts:1976-2080",
+            "Operation": "Transfer the replacement decoration batch through the existing $trySetDecorations/Fast route.",
+            "Cardinality": "One complete-batch RPC per extension update even when its nonempty ranges match the previous update; no per-range RPC.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same RPC count and O(N) payload. The old renderer path additionally called the upward maximum-maintenance walk after each insertion.",
+            "CriticalPathEffect": "RPC delivery precedes the renderer-side refresh and its completion acknowledgement."
+          }
+        ],
+        "ScalingInput": "Old batch size A and replacement size B: up to A deletions and exactly B insertions, with each new node belonging to one selected tree. Reused nodes do not cause duplicate insertions into other trees.",
+        "EffectiveConcurrency": "All deletions and insertions are synchronous in a single batch loop. Deferred events coalesce notifications, not the underlying per-range mutation. Repeated nonempty API calls are not newly coalesced or parallelized.",
+        "CacheBehavior": "Existing decoration IDs and IntervalNodes are reused where available, and warm subtype registrations are retained. Even identical ranges still traverse the existing delete/reset/insert path before and after the diff. Deletion's upward bound maintenance remains intact; node reset still initializes maxEnd.",
+        "MechanismConfidence": "High: the complete refresh loop, node reset, tree routing, deletion maintenance, and insertion repair were inspected. The diff changes neither refresh cardinality nor retained node lifetime.",
+        "MagnitudeUncertainty": "Savings depend on the existing tree and endpoint ordering. No independent timing or workload-frequency data was collected.",
+        "Verdict": "No reportable regression. Same allocations/reuse, boundary calls, deletion work, and event scheduling; insertion maximum maintenance is folded into its existing search."
+      },
+      {
+        "Scenario": "Typing, deleting, replacing, or applying multiple edits in a document containing decorations.",
+        "CriticalPath": "TextModel._doApplyEdits applies the in-memory buffer edits, then calls the decoration trees' acceptReplace for every content change before increasing the version and emitting content-change events. Overlapping decoration nodes are removed, edited, and reinserted synchronously.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "C content changes, tree population M, and K overlapping decorations per change. The existing search, deletion, edit, and K reinsertion operations remain; shifted nonoverlapping subtrees retain their delta-based handling.",
+        "EffectiveConcurrency": "Content changes run serially; each calls the three tree instances serially. For a given edit each decoration belongs to only one tree, so the effective reinsert count is the sum of overlapping nodes across the three trees, not three times that sum.",
+        "CacheBehavior": "The same nodes are reused. Cached absolute offsets and ranges are versioned as before. Coordinate deltas remain lazy; normalization triggers and full-tree normalization placement are unchanged. The added shifted-subtree test checks the coordinate-sensitive maximum invariant.",
+        "MechanismConfidence": "High: inspected _doApplyEdits, all acceptReplace phases, noOverlapReplace, normalization checks, and both rotations. The changed region and its maintenance callees perform in-memory arithmetic and pointer updates, with no subprocess, IPC, filesystem, database, or network calls.",
+        "MagnitudeUncertainty": "Overlap count and edit frequency control the visible cost; large overlapping batches could dominate typing latency, but the diff does not increase their operation count.",
+        "Verdict": "No reportable regression. Reinsertions use the improved path, coordinate-relative maxima are updated consistently, and deletion/normalization behavior is preserved."
+      },
+      {
+        "Scenario": "Local decoration movement, tracked-range updates, and migration between decoration trees after option changes.",
+        "CriticalPath": "TextModel._changeDecorationImpl and the tracked-range/option-change paths synchronously delete and reinsert an existing node before returning or completing the enclosing deferred notification batch.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "Number of requested mutations and log of the selected tree population. Each moved node is inserted once; unchanged option routing retains the existing no-reinsert path.",
+        "EffectiveConcurrency": "One synchronous mutation at a time; a movement is one deletion plus one insertion. Option changes reinsert only when the existing overview-ruler/injected-text routing changes.",
+        "CacheBehavior": "Existing node ownership, option objects, cached ranges, node reset behavior, and tree partitioning are unchanged. No new cache entries, listeners, or retained collections are created.",
+        "MechanismConfidence": "High: inspected the local callers and tree routing along with both maintenance algorithms. The relevant mutation path crosses no external expensive boundary.",
+        "MagnitudeUncertainty": "Mutation rates depend on editor features and extensions. The new checks add constant scalar work at nodes already visited during descent, while removing the separate upward insertion pass; no independently established user-visible slowdown.",
+        "Verdict": "No reportable regression. Insertion frequency, routing, lifetime, and synchronous placement are unchanged."
+      },
+      {
+        "Scenario": "Notebook tracked-range creation/movement and maintenance across cell splices in an already loaded notebook.",
+        "CriticalPath": "NotebookViewModel.setTrackedRange/_deltaCellDecorationsImpl insert into the shared IntervalTree implementation. The notebook splice handler calls acceptReplace before firing its view-cell change event.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "Tracked-range population T, inserted/moved ranges B, and K ranges overlapping each cell splice. Ordinary insertion remains O(log T); the diff removes the same additional upward pass from these insertions.",
+        "EffectiveConcurrency": "A single notebook decoration tree is mutated synchronously. Range batches and cell splices are processed serially; overlapping tracked ranges are reinserted once each per splice.",
+        "CacheBehavior": "Existing tracked nodes are reused on movement, removed IDs are deleted, and versioned offset resolution is unchanged. No new retained state or cache lifecycle is introduced.",
+        "MechanismConfidence": "High: repository search identified the notebook as the other production consumer, and its wrapper, tracked-range mutation loop, and splice call were inspected. The relevant interval-tree work is entirely in memory and adds no external boundary.",
+        "MagnitudeUncertainty": "Notebook range counts are workload-dependent. Cell-view-model construction elsewhere in the splice handler is unchanged and is not caused or rescheduled by this diff.",
+        "Verdict": "No reportable regression. This consumer receives the same traversal reduction with unchanged mutation count and event ordering."
+      },
+      {
+        "Scenario": "Decoration interval queries used after insertion, including queries after edits have shifted subtree coordinates.",
+        "CriticalPath": "IntervalTree.intervalSearch uses subtree maxEnd to prune branches and caches absolute offsets for matching nodes. TextModel converts results to ranges before consumers can use them.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "Existing tree size, query span, and actual overlapping intervals control traversal and result allocation. The diff does not change query frequency or result cardinality.",
+        "EffectiveConcurrency": "Queries are synchronous tree traversals; there is no parallel work or external boundary in the reviewed query/maximum-maintenance path.",
+        "CacheBehavior": "Versioned cached offsets/ranges are unchanged. Each ancestor's new maximum equals the previous maximum or the incoming endpoint in that ancestor's coordinates; rotations still recompute the nodes they move, and deletions still permit maxima to decrease.",
+        "MechanismConfidence": "High: inspected intervalSearch pruning, computeMaxEnd, both rotations, delta accumulation, node initialization/reset, and the invariant assertion used by the added test.",
+        "MagnitudeUncertainty": "Search cost depends on interval overlap patterns, but no new loss of pruning or larger retained bound was established.",
+        "Verdict": "No reportable regression. The descent update preserves the augmentation used for pruning rather than broadening bounds or retaining stale maximum endpoints."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over the full two-file inventory and both complete diffs against base 25119fd268a19c2bac50d914986572ce5d4aaa5d. Traced extension batch application/refresh, local mutations, edit-driven reinsertion, notebook consumers, and interval-query pruning, including unchanged IPC cardinality, caching, ownership, and synchronous execution. No high-confidence diff-introduced performance regression found. Submitted one internal regression-fix record for the removed repeated ancestor walk with base-line blame provenance. Static read-only review; no independent performance measurements."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T09:38:13.036155871Z",
+    "CompletedAt": "2026-12-23T09:43:17.528520049Z",
+    "WallClockMilliseconds": 304492,
+    "ModelCalls": 9,
+    "InputTokens": 283122,
+    "OutputTokens": 6648,
+    "TotalTokens": 289770,
+    "ReasoningTokens": 2469,
+    "CacheReadTokens": 232804,
+    "CacheWriteTokens": 50291,
+    "APIDurationMilliseconds": 151847,
+    "ToolCalls": 34,
+    "NanoAIUnits": 21554190000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 232804,
+      "cache_write": 50291,
+      "input": 27,
+      "output": 6648
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

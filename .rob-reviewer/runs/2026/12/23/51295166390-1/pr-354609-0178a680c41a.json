@@ -1,0 +1,222 @@
+{
+  "PullRequest": {
+    "Number": 354609,
+    "Title": "chat: Avoid copying completed requests on incremental saves",
+    "Body": "Addresses the renderer save path in #349604 ([heap profile](https://github.com/microsoft/vscode/issues/349604#issuecomment-7779045897), [allocation profile](https://github.com/microsoft/vscode/issues/349604#issuecomment-7803988149)).\r\n\r\n`ObjectMutationLog` skipped completed requests during comparison, but only **after** extracting and deep-cloning the entire local chat history. Even a title change could keep two copies of the history alive until the write finished.\r\n\r\nThis change keeps the request ID and terminal state for comparison instead of retaining the payload. Incremental saves reuse the matching prefix of completed, cancelled or failed requests. Reopened requests and replaced history are written in full, as are initial saves and log compaction. The on-disk format is unchanged.\r\n\r\n### Evidence\r\n\r\nI ran the production serializer in a Linux Code OSS renderer (Electron 45.8.2) with two synthetic local chats, each containing 128 completed turns with 512 KiB of Markdown and 512 KiB of tool-result metadata per turn (256 MiB total). Heap values are **additional V8 heap after GC** relative to the live models before saving, not total process memory.\r\n\r\n| Both sessions combined | Before | After |\r\n| --- | ---: | ---: |\r\n| Heap while a 94-byte title update was pending | 513.04 MiB | 0.09 MiB |\r\n| Heap after confirming the writes | 256.56 MiB | 0.08 MiB |\r\n| Median no-op save time (5 runs) | 408.3 ms | 0.7 ms |\r\n| Completed results read per no-op save | 256 | 0 |\r\n\r\nBoth versions emitted the same byte counts and replayed the titles, request IDs, Markdown and tool results. The patch does not limit full-snapshot size or address extension-host or agent-invocation RPC allocations.\r\n\r\n### Related reports\r\n\r\n- #328610: long chats freeze the whole window about once a minute, consistent with the default storage flush interval.\r\n- #331901: Linux renderer OOM during long, tool-heavy sessions. The separate NodeService OOM is outside this change.\r\n\r\nNeither report has an allocation profile tying it to this path, so these are candidates for retesting, not confirmed fixes.\r\n\r\n### Validation\r\n\r\n[Manual verification steps and measurement method](https://github.com/microsoft/vscode/issues/349604#issuecomment-7977923778)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354609",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "25119fd268a19c2bac50d914986572ce5d4aaa5d",
+    "HeadRef": "fix/chat-sealed-request-storage-349604",
+    "HeadSHA": "0178a680c41adc3ed822d6b438d69c125d8e53c9",
+    "CreatedAt": "2026-12-23T03:29:52Z",
+    "UpdatedAt": "2026-12-23T03:51:00Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "perf",
+      "chat"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 218,
+      "BasePath": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts",
+      "BaseLine": 411,
+      "IntroducingPath": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts",
+      "IntroducingCommit": "5438d07dd307c360160fdf8761fc0119380e493a",
+      "MechanismFamily": "serialization-allocation",
+      "PerformanceCategory": "memory",
+      "Mechanism": "Every incremental save traversed and JSON-deep-cloned the completed request payloads of each live local chat before sealed-object diff suppression. Cost scaled with total historical payload bytes on every storage flush, and full previous/current baseline graphs could coexist while asynchronous writes were pending.",
+      "Symptom": "Statically established repeated renderer-thread serialization, allocation/GC pressure, and retained historical payload copies during periodic no-op or small metadata saves; exact latency and heap sizes were not independently measured.",
+      "FixedBehavior": "Incremental extraction receives the last confirmed baseline and reuses the matching prefix of terminal requests using only request IDs and terminal states. Confirmed and pending baselines retain small comparison records for sealed requests instead of their payloads. Initial saves and compaction still extract and serialize the full history.",
+      "Evidence": "Base write() line 411 unconditionally extracted the entire model before diffing. The request schema extracts response parts and result metadata through Adapt.value(), whose object path uses JSON.stringify/JSON.parse in deepCloneWithFallback(); sealed objects were skipped only later in _diffObject(). ChatServiceImpl registers saveState() on storageService.onWillSaveState (line 426), selects all eligible live local chats (lines 478-493), and ChatSessionStore.writeSession invokes the serializer before file I/O (line 373). The default storage flush interval is 60 seconds (platform/storage/common/storage.ts:363). Thus even no-op/title saves repeatedly cloned completed history synchronously, and confirmed/pending baselines retained full payloads. The added extraction reuse at chatSessionOperationLog.ts:218-219 and objectMutationLog.ts:129-135 avoids payload extraction for the matching sealed prefix; the compact baseline at chatSessionOperationLog.ts:232-249 releases completed payloads. The added getter-count test at chatSessionOperationLog.test.ts:135-167 specifically asserts zero completed-result reads for incremental saves. Blame identifies the unconditional extraction as introduced by the append-log implementation.",
+      "Confidence": 0.99
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "serialization-allocation",
+      "repeated-work",
+      "unbounded-retention",
+      "cache-lifecycle",
+      "boundary-fanout",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Warm periodic saves, title/draft changes, and appending or completing a turn in existing local chats",
+        "CriticalPath": "ChatServiceImpl.saveState first updates the index synchronously, then queues session persistence. Within the queued task, extraction/diff/encoding execute synchronously on the renderer thread before asynchronous file writes; confirmation and completion of the shared store queue wait for those writes. Routine saves are not awaited by interaction handlers, but their synchronous CPU work can still block the renderer.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts:value, deepCloneWithFallback, write; chatSessionOperationLog.ts:storageSchema.requests",
+            "Operation": "Extract serializable model state, JSON-clone object-valued fields, and stringify emitted mutation entries.",
+            "Cardinality": "One extraction/diff per selected model per flush. Before: clone historical payloads across all N requests on every save. After: inspect N lightweight request identities/states but clone payloads only in the nonreusable suffix; stringify only emitted entries as before.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Unconditional full extraction preceded sealed-object diff suppression, including on no-op saves.",
+            "CriticalPathEffect": "Synchronous renderer work before issuing each model's file write. The diff removes completed-prefix payload work from this path."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:writeSession, lines 396-399",
+            "Operation": "Append or replace a local session's JSONL file through fileService.writeFile, then confirm the serializer baseline.",
+            "Cardinality": "Zero session file writes for a no-op; one write per model producing nonempty data. No per-request file calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same zero-or-one write per model and append/replace policy.",
+            "CriticalPathEffect": "Awaited before baseline confirmation and completion of the current store task; same placement as before."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:updateAndFlushIndexSync, flushIndexIfChanged",
+            "Operation": "Store a serialized session metadata index through IStorageService when dirty.",
+            "Cardinality": "A single index-wide store when dirty, not a store for each request; warm unchanged index is skipped. The later queued flush is also dirty-guarded.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical dirty checking and metadata index persistence.",
+            "CriticalPathEffect": "The synchronous index update occurs in the storage save handler; unchanged by this PR."
+          }
+        ],
+        "ScalingInput": "M eligible live local chat models, each with N historical requests and B bytes of history. The effective reusable set is only the matching sealed prefix; the first nonreusable item causes full extraction of that suffix. Typically historical turns are sealed and only the latest turn remains mutable.",
+        "EffectiveConcurrency": "ChatSessionStore.storeQueue serializes whole store tasks. A task starts writeSession for all supplied models with Promise.all: synchronous serializer calls run sequentially on the JS thread, while resulting file writes may overlap across models. No concurrency policy changes in this diff.",
+        "CacheBehavior": "Per-model serializers retain the last confirmed baseline. Warm saves reuse matching request IDs and sealed states without reading completed payloads. Pending baselines are committed only after persistence. No-op saves retain the existing baseline and emit an empty buffer. No new cache keys, negative-cache behavior, or in-flight joining is introduced.",
+        "MechanismConfidence": "High: traced the periodic storage listener, model selection, shared sequencer, serializer extraction, JSON cloning, write await, and confirmWrite ownership.",
+        "MagnitudeUncertainty": "Actual history sizes, simultaneously live models, storage latency, and renderer pause durations vary. No independent timing or heap measurements were made.",
+        "Verdict": "No introduced performance regression. The diff removes repeated historical-payload cloning and retention. Recorded the concrete regression fix with blame provenance."
+      },
+      {
+        "Scenario": "First persistence, explicit initial snapshots, serialized-session migration, and log compaction",
+        "CriticalPath": "A full snapshot must be extracted or supplied, encoded, and written before the initial save or compaction completes. Compaction is selected when confirmed entry count exceeds 1024. Shutdown can join the pending store task.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts:createInitialFromSerialized and write, lines 344-350 and 420-428",
+            "Operation": "Serialize a complete Initial entry; live-model initial saves and compaction first extract all fields.",
+            "Cardinality": "One full snapshot encoding per affected session, with the same full-payload extraction as before. The new comparison-baseline construction adds an O(N) shallow pass but removes retained sealed payload graphs.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Full extraction and Initial encoding on the same initial-save/compaction conditions, retaining the full value as the baseline.",
+            "CriticalPathEffect": "Synchronous before file I/O, unchanged in placement and full-snapshot requirement."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:writeSession, lines 395-403",
+            "Operation": "Replace the session log with the encoded Initial entry.",
+            "Cardinality": "One full-file write per initial or compacted session; serialized migrations also write one snapshot per supplied session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same full-file replacement and migration write cardinality.",
+            "CriticalPathEffect": "Awaited before save completion; unchanged."
+          }
+        ],
+        "ScalingInput": "Full payload bytes B and request count N for each session being initially written or compacted; migration scales with the number of serialized sessions supplied.",
+        "EffectiveConcurrency": "Normal saves and workspace operations use the existing global store sequencer; file writes across models inside a save task can overlap. Migration uses the existing Promise.all across serialized sessions. Full JSON extraction/encoding remains synchronous.",
+        "CacheBehavior": "No confirmed baseline, or an exceeded compaction threshold, deliberately disables extraction reuse. getDiffBaseline builds lightweight sealed records, but the outgoing initial entry retains the full serialized snapshot until encoding completes. Compaction resets the committed entry count after confirmation; failed writes keep the old confirmed baseline.",
+        "MechanismConfidence": "High: checked full-extraction selection before reuse, snapshot encoding, compaction threshold, and the added compaction coverage.",
+        "MagnitudeUncertainty": "Very large full snapshots remain expensive, but that behavior and its scheduling predate this change. The new per-request lightweight bookkeeping has no established realistic independent regression.",
+        "Verdict": "No reportable regression. Full-snapshot cost is intentionally preserved; the removed retention is a performance improvement."
+      },
+      {
+        "Scenario": "Opening a stored local chat and subsequently saving the restored model",
+        "CriticalPath": "ChatSessionStore.readSession queues behind existing store work, awaits the session file, replays all log entries, revives/normalizes data, and returns it for ChatModel hydration. The returned serializer becomes model-owned and supplies the baseline for later saves.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:readSessionFromLocation and readSessionFromPreviousLocation, lines 705-785",
+            "Operation": "Read the JSONL session file, falling back to flat JSON and possibly the previous empty-window location.",
+            "Cardinality": "One successful log read normally; an additional flat read only when log data is unavailable, plus an old-location read only on the existing applicable missing-flat-file path.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical file selection, sequential fallback, and read counts.",
+            "CriticalPathEffect": "Session opening waits for these existing reads."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts:read, lines 356-409; chatSessionStore.ts:readSessionFromLocation",
+            "Operation": "Decode and JSON-parse log entries, replay mutations, then revive and normalize the full session.",
+            "Cardinality": "One parse per nonempty log entry, as before. The diff additionally makes one shallow O(N) baseline pass after replay instead of retaining the complete returned history in the serializer.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same full log replay, revival, and normalization, with the full reconstructed state also retained as _previous.",
+            "CriticalPathEffect": "Synchronous parsing/hydration remains on the session-open path; no extra full-payload parse or clone is added."
+          }
+        ],
+        "ScalingInput": "Requested sessions, log byte size, log entry count, and restored request count N. Reads are per requested session file, not per request or response part.",
+        "EffectiveConcurrency": "Reads through readSession are serialized by the existing storeQueue. File fallback attempts for a given session are sequential. No new subprocess, network, or direct database calls are introduced.",
+        "CacheBehavior": "A restored log establishes a warm lightweight comparison baseline while returning the complete reconstructed session. Subsequent saves reuse the sealed prefix without rereading the file. Flat-format fallback still yields a serializer without a log baseline and therefore a full first log save. No new negative caching or automatic retry loop appears.",
+        "MechanismConfidence": "High: traced file fallback, read replay, returned data reference, ChatModel.dataSerializer ownership, and warm-save reuse.",
+        "MagnitudeUncertainty": "Log sizes and entry counts are input-dependent; no measured open-time comparison is available.",
+        "Verdict": "No high-confidence performance regression. Existing I/O and replay cardinality are unchanged; serializer-owned retention is reduced."
+      },
+      {
+        "Scenario": "Replacing or truncating history, reopening a terminal request, and retrying an unconfirmed save",
+        "CriticalPath": "A save compares against the last confirmed baseline, reconstructs the nonreusable suffix, emits the required replacement mutations, and waits for a successful file write before advancing comparison state. A reopened terminal item is replaced in full so compact-baseline omissions cannot survive on disk.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts:array.extract and _diffArray, lines 129-135 and 608-623",
+            "Operation": "Fully extract nonreusable request suffixes and encode replacement mutations; encode a reopened sealed request as a full Set.",
+            "Cardinality": "One extraction per suffix item per save attempt. Previously every request was extracted on every attempt. Key replacement still encodes one suffix mutation; reopening newly encodes one complete item, not one operation per historical request.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Always extracted all request payloads; key mismatch already encoded a full suffix, while reopening used field diffs against a retained full baseline.",
+            "CriticalPathEffect": "Synchronous before the existing session write. Full reopened-item replacement is coupled to discarding the previous payload baseline and preserves authoritative persisted state."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:writeSession, lines 395-399",
+            "Operation": "Append all emitted replacement/diff entries in a single session-file write.",
+            "Cardinality": "At most one append per nonempty session save attempt; reopening can increase bytes for that one item, but introduces no per-request boundary fan-out. Failed writes are attempted again only through a later normal save.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same file call count and confirmation ordering. A reopened request could emit smaller field-level changes because the serializer retained its entire prior payload.",
+            "CriticalPathEffect": "Awaited before confirmWrite and queue progress, as before."
+          }
+        ],
+        "ScalingInput": "N requests, payload bytes in the suffix starting at the first nonreusable item, and the number of externally triggered retry attempts. Replacing a key already rewrote its entire suffix before this PR; reopening a sealed item now emits one full item Set rather than property-level deltas.",
+        "EffectiveConcurrency": "The existing global store queue prevents overlapping save tasks from concurrently advancing the same model baseline. Models within one task can have overlapping asynchronous writes. Failed writes are not confirmed; a later save recomputes against the old baseline. No new autonomous retry scheduling is added.",
+        "CacheBehavior": "Matching sealed prefix records are reused. The first nonmatching or mutable request disables reuse for the remaining extraction, preventing compact stubs from being written as replacement history. Confirmed and pending baselines remain distinct; unsuccessful writes cannot advance the baseline.",
+        "MechanismConfidence": "High for extraction, suffix replacement, retry baseline, and write-call cardinality; no evidence establishes a new hot reopening loop or increased retry frequency.",
+        "MagnitudeUncertainty": "Frequency and payload size of terminal-to-mutable transitions are uncertain. A one-time full-item replacement is an intentional consequence of removing full historical shadow state, not evidence of a separate high-confidence regression warranting that state's restoration.",
+        "Verdict": "No actionable high-confidence performance regression. Preserved suffix semantics and confirmation ordering; the bounded reopened-item replacement is necessary for compact comparison baselines."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all three changed files and every diff page against base 25119fd268a19c2bac50d914986572ce5d4aaa5d. Traced warm saves, first saves/compaction, restore, history replacement/reopening, and failed-write retries, including serialization, filesystem boundaries, index storage, lifecycle ownership, cache behavior, and effective concurrency. No new high-confidence performance findings. Recorded one concrete serialization/allocation regression fix with introducing commit 5438d07dd307c360160fdf8761fc0119380e493a. Static read-only review; magnitude was not independently profiled."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T09:25:15.630976126Z",
+    "CompletedAt": "2026-12-23T09:28:09.064271809Z",
+    "WallClockMilliseconds": 173433,
+    "ModelCalls": 9,
+    "InputTokens": 328276,
+    "OutputTokens": 6039,
+    "TotalTokens": 334315,
+    "ReasoningTokens": 1529,
+    "CacheReadTokens": 267714,
+    "CacheWriteTokens": 60535,
+    "APIDurationMilliseconds": 121879,
+    "ToolCalls": 28,
+    "NanoAIUnits": 23855290000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 267714,
+      "cache_write": 60535,
+      "input": 27,
+      "output": 6039
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

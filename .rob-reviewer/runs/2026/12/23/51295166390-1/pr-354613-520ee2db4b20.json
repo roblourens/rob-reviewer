@@ -1,0 +1,198 @@
+{
+  "PullRequest": {
+    "Number": 354613,
+    "Title": "ipc: Read type tags and variable-length integers without slicing",
+    "Body": "Fixes #340071\r\n\r\nChannel IPC used to create a `VSBuffer` and a typed-array view just to read one byte. For arrays this happened for every element's type tag and every byte of each variable-length integer, including lengths. A CPU profile of a synthetic integer array showed `BufferReader.read` under `readIntVQL` and recursive `deserialize`.\r\n\r\n`BufferReader.readUInt8()` now reads directly at the cursor and advances it. Payloads still use slices. The wire format, message ordering and extension-host JSON RPC decoder are unchanged.\r\n\r\n### Evidence\r\n\r\nLinux x64 Code OSS renderer, Electron 45.8.2, comparing `25119fd268a` with `520ee2db4b2`. I alternated the two `IPCClient` receivers on identical pre-encoded events with a subscriber in the same window. Times are medians across three renderer runs, each with 14 paired batches after warm-up. They exclude encoding and transport.\r\n\r\n| Synthetic event | Main | Patched | Reduction |\r\n| --- | ---: | ---: | ---: |\r\n| 50,000 signed integers | 8.425 ms | 3.775 ms | 55% |\r\n| 10,000 directory entries | 7.13 ms | 5.74 ms | 20% |\r\n| 10,000 paths | 4.68 ms | 4.43 ms | 5% |\r\n| Small mixed array | 1.91 µs | 1.44 µs | 25% |\r\n\r\nFor one decode of the directory event's header and body, slice calls fell from **70,010 to 10,000**. The remaining slices are the filenames. Large single-string events showed no consistent improvement. The original sample doesn't identify the payload; these measurements isolate the cost of the sampled recursive decode path.\r\n\r\n[Reproduction, slice counts and verification steps](https://github.com/microsoft/vscode/issues/340071#issuecomment-7979324087)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354613",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "25119fd268a19c2bac50d914986572ce5d4aaa5d",
+    "HeadRef": "fix/ipc-deserialization-340071",
+    "HeadSHA": "520ee2db4b20716f5cb6317e18b6879cc5ba6b69",
+    "CreatedAt": "2026-12-23T04:28:05Z",
+    "UpdatedAt": "2026-12-23T04:32:47Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "perf"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/base/parts/ipc/common/ipc.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 176,
+      "BasePath": "src/vs/base/parts/ipc/common/ipc.ts",
+      "BaseLine": 175,
+      "IntroducingPath": "src/vs/base/parts/ipc/common/ipc.ts",
+      "IntroducingCommit": "0899758daeebc6d5429679b4e9b5d76ee9794273",
+      "MechanismFamily": "serialization-allocation",
+      "PerformanceCategory": "gc",
+      "Mechanism": "The VQL decoder allocated a VSBuffer wrapper and a typed-array view for every encoded integer/length byte through reader.read(1). For arrays of directory tuples or integers, this caused temporary object allocation proportional to total encoded metadata bytes on the synchronous IPC receive path, increasing CPU and GC work before request completion or listener delivery.",
+      "Symptom": "Statically established allocation and CPU/GC overhead on synchronous IPC decoding, scaling with collection elements and encoded varint bytes. Large directory replies are a concrete product trigger; no elapsed-time measurements were independently collected.",
+      "FixedBehavior": "Reads tags and varint bytes directly from the existing buffer at the cursor. Payload slices, recursive decoding, message routing, ordering and boundary-call counts remain unchanged; metadata no longer allocates VSBuffer wrappers or typed-array views.",
+      "Evidence": "The deleted base line 175 calls reader.read(1) for every byte in readIntVQL. BufferReader.read delegates to VSBuffer.slice, which creates both a subarray view and a new VSBuffer (src/vs/base/common/buffer.ts:204-208). deserialize recursively traverses arrays and calls readIntVQL for array/string/buffer lengths and integer values. ChannelClient.onBuffer (765-783) synchronously decodes matching response/event bodies before resolving requests or firing listeners; ChannelServer.onRawMessage similarly decodes requests. A real collection source is DiskFileSystemProviderClient.readdir (89-90) and the server's [string, FileType][] response. Added ipc.ts:176 and :217-218 replace varint slicing with cursor-based scalar access, and :310 removes the same allocation for each type tag. The new ipc.test.ts:466-479 asserts a nested mixed payload uses only its one actual payload slice. Blame identifies commit 0899758daeebc6d5429679b4e9b5d76ee9794273 as introducing the old per-varint-byte read.",
+      "Confidence": 0.99
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "serialization-allocation",
+      "repeated-work",
+      "synchronous-ui-work",
+      "boundary-fanout"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Resolve a large directory through the renderer's main-process filesystem channel, receiving a nested [filename, FileType][] reply.",
+        "CriticalPath": "DiskFileSystemProviderClient.readdir must receive the reply, and ChannelClient.onBuffer must synchronously deserialize its header and body before the request promise resolves. Server request decoding likewise precedes filesystem dispatch. The diff reduces metadata allocations on both decode paths; it does not move additional work onto this path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/files/common/diskFileSystemProviderClient.ts:89-90; src/vs/base/parts/ipc/common/ipc.electron.ts:23-25",
+            "Operation": "Send a readdir request and return the entire array in one logical response over the existing channel transport.",
+            "Cardinality": "One request and one response per directory operation, independent of entry count; initialization is amortized across the connection.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical logical IPC message count, wire format, and grouping.",
+            "CriticalPathEffect": "The caller waits for server dispatch, filesystem work, transport, and response decoding."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/files/node/diskFileSystemProvider.ts:133-157",
+            "Operation": "Read directory entries using Promises.readdir with file types, and resolve symbolic-link targets through stat.",
+            "Cardinality": "One logical directory listing and additional existing stat work only for symbolic links; the maxChildren limit is unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same directory listing, symbolic-link stat fan-out, and Promise.all already occurred.",
+            "CriticalPathEffect": "Directory enumeration and the provider's Promise.all must finish before the reply is sent."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:173-183,212-226,309-329,765-784; src/vs/base/common/buffer.ts:204-208",
+            "Operation": "Decode recursive array tags, lengths, integer values, and filename payloads.",
+            "Cardinality": "One scalar access per tag and varint byte; one retained payload slice per filename. Existing full-duplex client/server listeners each inspect headers, but only the relevant listener decodes the body.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same body and headers were decoded, but every tag and varint byte additionally created a typed-array view and VSBuffer wrapper through read(1). Payload slicing was already zero-copy and remains so.",
+            "CriticalPathEffect": "Synchronous decoding precedes promise resolution and occupies the receiving event loop."
+          }
+        ],
+        "ScalingInput": "N returned directory entries after the existing maxChildren limit, plus total filename bytes and varint-encoded lengths. One directory produces one aggregated reply, not N IPC requests. For short filenames and single-byte types, each tuple previously incurred six metadata slices plus its filename payload slice; now only the filename payload slice remains.",
+        "EffectiveConcurrency": "Decode is synchronous on each receiving JavaScript event loop. Directory requests can overlap asynchronously. The provider retains its existing Promise.all over directory entries, including asynchronous stat calls for symbolic links; the diff introduces no concurrency or scheduling changes.",
+        "CacheBehavior": "There is no decode or directory-result cache in the traced channel/provider methods: every delivered reply is decoded. OS filesystem caches may change I/O time but not metadata read count. No cache keys, negative caching, coalescing, or invalidation change.",
+        "MechanismConfidence": "High: traced the renderer provider, channel request/reply routing, recursive decoder, VSBuffer.slice allocation, and direct readUInt8 implementation.",
+        "MagnitudeUncertainty": "Actual directory sizes, filename lengths, filesystem latency, and runtime allocation costs vary. No timing measurements were independently collected.",
+        "Verdict": "No introduced regression. The diff removes collection-scaling metadata allocations without changing boundary counts, concurrency, payload slicing, or object lifetimes. Recorded the proven varint allocation fix with blame provenance."
+      },
+      {
+        "Scenario": "Establish an IPC connection and release channel calls waiting for initialization.",
+        "CriticalPath": "IPCClient sends its context; IPCServer's first-message handler decodes it and constructs channel endpoints. ChannelClient decodes Initialize before setting Idle and releasing whenInitialized waiters. All changed reads remain synchronous, with less allocation.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:1035-1045,869-873,355-361; src/vs/base/parts/ipc/electron-browser/ipc.electron.ts:21-25; src/vs/base/parts/ipc/common/ipc.mp.ts:59-60",
+            "Operation": "Send the initial serialized context and existing Initialize responses via Electron IPC or MessagePort transport; Electron also retains its existing hello notification.",
+            "Cardinality": "One context message per IPCClient and one Initialize per ChannelServer, constant per endpoint, plus existing transport setup notifications.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical setup messages, ordering, and initialization gating.",
+            "CriticalPathEffect": "Handshake reception gates queued channel calls."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:869-870,765-778",
+            "Operation": "Decode connection context and Initialize header using the common decoder.",
+            "Cardinality": "One context decode and the existing header decodes per initialization message; scalar reads scale with their encoded metadata size.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same decoder placement and cardinality, with temporary slices for type tags and each varint byte.",
+            "CriticalPathEffect": "Decode completes before endpoint registration or initialization notifications."
+          }
+        ],
+        "ScalingInput": "Connection count and encoded context/header size. Handshake messages are constant per endpoint; a large queue of waiting calls retains its pre-existing release behavior.",
+        "EffectiveConcurrency": "Initialization callbacks execute synchronously per endpoint; deferred calls retain their existing promise-based release behavior. No added await, new queue, limiter change, or initialization fan-out.",
+        "CacheBehavior": "The existing State.Idle flag and memoized initialization promise avoid reinitializing an established channel. No cache or coalescing changes; new connections take the cold handshake and established ones bypass it.",
+        "MechanismConfidence": "High: inspected IPCClient construction, IPCServer first-message handling, initialization dispatch, and concrete Electron/MessagePort sends.",
+        "MagnitudeUncertainty": "Typical handshake payloads are small, so improvement may be minor. Connection frequency and queued-call counts are workload-dependent.",
+        "Verdict": "No reportable regression: less scalar-read allocation, unchanged startup dependencies and boundary traffic."
+      },
+      {
+        "Scenario": "Read a file as a whole binary reply or as streamed binary channel events.",
+        "CriticalPath": "Whole-file reads wait for server filesystem access and reply decoding before resolving. Stream consumers receive each chunk only after synchronous event decoding; completion and cancellation keep their existing paths. The diff changes metadata reads only, not chunk bytes, stream buffering, or transport placement.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/files/node/diskFileSystemProvider.ts:226-249,264-280",
+            "Operation": "Open/read/close a file for a whole-file read, or drive open/read/close through readFileIntoStream with 256 KiB buffers.",
+            "Cardinality": "One logical whole-file read sequence, or one open/close sequence with repeated reads according to stream length and partial reads. Existing atomic locking remains per resource.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same I/O APIs, target chunk size, locking, and cancellation.",
+            "CriticalPathEffect": "Whole-file completion or each chunk's availability depends on filesystem reads."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/files/common/diskFileSystemProviderClient.ts:98-113; src/vs/platform/files/node/diskFileSystemProviderServer.ts:102-138; src/vs/base/parts/ipc/common/ipc.ts:476-484",
+            "Operation": "Return a VSBuffer for whole-file reads, or send VSBuffer chunks through the existing readFileStream event subscription.",
+            "Cardinality": "One request/reply for a whole-file read. Streaming uses the existing subscription, one EventFire per emitted chunk, completion/error events, and existing disposal traffic.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same event and request counts, payload bytes, ordering, and listener lifecycle.",
+            "CriticalPathEffect": "Each response/event must arrive before consumer progress."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/parts/ipc/common/ipc.ts:309-329,765-784; src/vs/platform/files/common/diskFileSystemProviderClient.ts:105-117",
+            "Operation": "Decode message headers, binary type tags and lengths, then expose the existing binary payload slice to the consumer.",
+            "Cardinality": "One binary payload slice per binary body, with scalar reads for its tag and length plus header metadata. Existing stream concatenation is unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical binary payload slices and stream buffering, plus short-lived metadata slices now removed.",
+            "CriticalPathEffect": "Synchronous decode precedes resolving the whole-file promise or delivering a stream chunk."
+          }
+        ],
+        "ScalingInput": "File bytes and number of emitted chunks. The provider targets 256 KiB read buffers for streaming; one event is sent per emitted chunk, not per byte. Metadata work scales with messages and encoded length bytes, while existing payload processing scales with file size.",
+        "EffectiveConcurrency": "Existing atomic whole-file reads acquire a per-resource lock; ordinary reads and separate resources can overlap. Stream I/O and channel event delivery retain existing scheduling and cancellation. Scalar decode remains synchronous per received message.",
+        "CacheBehavior": "No new content or decode cache. OS caching can reduce read latency, but each received binary message still has its metadata decoded. Existing per-resource lock state is unchanged and is not a result cache.",
+        "MechanismConfidence": "High: traced the client read APIs, server response/event emission, provider I/O and chunk size, and binary deserialization cases.",
+        "MagnitudeUncertainty": "Large payloads are likely dominated by transport and I/O; exact savings depend on chunk count and runtime. No independent timings collected.",
+        "Verdict": "No reportable regression: binary payload allocation, retention, boundary counts, and concurrency are preserved; metadata decoding allocates less."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over both changed files and all diff pages against base 25119fd268a19c2bac50d914986572ce5d4aaa5d. Inspected shared decoder primitives, recursive dispatch, initialization, request/event routing, transports, filesystem clients/providers, and the added slice-count test. No high-confidence diff-introduced performance regressions found. Recorded one concrete serialization-allocation regression fix, with base-line blame identifying commit 0899758daeebc6d5429679b4e9b5d76ee9794273. Static read-only review; no independent performance measurements."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T09:34:29.154734833Z",
+    "CompletedAt": "2026-12-23T09:38:08.186681328Z",
+    "WallClockMilliseconds": 219031,
+    "ModelCalls": 8,
+    "InputTokens": 223321,
+    "OutputTokens": 5509,
+    "TotalTokens": 228830,
+    "ReasoningTokens": 1380,
+    "CacheReadTokens": 177739,
+    "CacheWriteTokens": 45558,
+    "APIDurationMilliseconds": 111596,
+    "ToolCalls": 34,
+    "NanoAIUnits": 18680690000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 177739,
+      "cache_write": 45558,
+      "input": 24,
+      "output": 5509
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

@@ -1,0 +1,172 @@
+{
+  "PullRequest": {
+    "Number": 354610,
+    "Title": "base: Avoid sorting keys in deep object comparisons",
+    "Body": "Fixes #314403\r\nFixes #329978\r\nFixes #314135\r\n\r\nThe renderer profiles point to `objects.equals` in two places: saving an active chat request and checking whether a language model provider returned different metadata. The samples show CPU work, not a stack overflow.\r\n\r\nPreviously, every nested object comparison collected two arrays of enumerable keys, sorted both and recursively compared the arrays. This change collects the first object's keys and checks the second object's keys as it enumerates them. Only a mismatch in enumeration order requires a `Set` for membership checks. The key counts must still match before comparing values. This preserves order-independent comparison and inherited enumerable properties.\r\n\r\n### Evidence\r\n\r\nLocal Linux Code OSS renderer (Electron 45.8.2), comparing `25119fd268a` with `db248dd8393`. These are synthetic inputs to production code, not end-user latency measurements.\r\n\r\n| Workload | Before | After | Reduction |\r\n| --- | ---: | ---: | ---: |\r\n| Deep comparison of 10,000 nested chat references | 18.4 ms | 9.6 ms | 48% |\r\n| No-op save of the pending request with those references | 40.8 ms | 29.3 ms | 28% |\r\n| Model refresh, 32 fresh but equivalent metadata objects | 0.230 ms | 0.113 ms | 51% |\r\n| Model refresh, 256 fresh but equivalent metadata objects | 1.800 ms | 0.747 ms | 59% |\r\n\r\nChat figures are medians of 15 calls. At 1,000 references, the save difference was small (3.7 vs 3.6 ms). Unchanged saves emitted no bytes and a nested edit survived replay.\r\n\r\nBoth model reports point to the same per-model comparison. Refresh figures are medians across three independent renderer runs per build with an in-memory provider. Key reordering was silent; a changed nested default triggered exactly one notification. The service already coalesces queued resolutions. A model ID alone cannot tell us whether its capabilities or configuration changed, so this keeps the full comparison rather than caching by ID.\r\n\r\n### Validation\r\n\r\n[Chat save profile and verification](https://github.com/microsoft/vscode/issues/314403#issuecomment-7978256642) · [Model refresh profile and verification](https://github.com/microsoft/vscode/issues/329978#issuecomment-7978256664) · [Earlier model report](https://github.com/microsoft/vscode/issues/314135#issuecomment-7978261452)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354610",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "25119fd268a19c2bac50d914986572ce5d4aaa5d",
+    "HeadRef": "fix/chat-diff-equality-314403",
+    "HeadSHA": "eb813b1d7c6de130ba473ab3de049378630d1fde",
+    "CreatedAt": "2026-12-23T03:43:44Z",
+    "UpdatedAt": "2026-12-23T04:05:09Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "perf",
+      "chat",
+      "chat-lm-management"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/base/common/objects.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 149,
+      "BasePath": "src/vs/base/common/objects.ts",
+      "BaseLine": 148,
+      "IntroducingPath": "src/vs/base/common/objects.ts",
+      "IntroducingCommit": "8f35cc4768393b25468416829e980d7550619fb1",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "cpu",
+      "Mechanism": "Two arrays of enumerable keys were collected and sorted at every non-identical object visited by recursive equality, followed by a recursive key-array comparison. For R comparable nested objects with K enumerable keys this adds repeated sorting work and temporary arrays on synchronous chat snapshot-save and warm model-metadata refresh paths.",
+      "Symptom": "Avoidable synchronous CPU and transient allocation during saves of active requests with many nested references and refreshes returning fresh but equivalent model metadata. Magnitude is workload-dependent; no end-user timing is asserted.",
+      "FixedBehavior": "Enumerates one object's keys once and counts/checks the other's keys in enumeration order, allocating one Set only on an order mismatch. Removes two key sorts and a second key-array allocation plus recursive comparison of the key arrays at each visited object, while retaining structural value comparison.",
+      "Evidence": "Base objects.equals sorts oneKeys at line 148 and otherKeys at line 154 for every recursively compared non-identical object. The diff removes both sorts and the second key array. ChatSessionOperationLog's requestSchema.contentReferences (chatSessionOperationLog.ts:163) uses this comparator; Adapt.value.extract deep-clones object values (objectMutationLog.ts:101-116), so unsealed requests compare fresh snapshots on each save through ObjectMutationLog.write/_diff. Sealed completed requests are skipped. Independently, LanguageModelsService._resolveAllLanguageModels (languageModels.ts:1625-1639) compares metadata per unique returned identifier on warm unchanged refreshes, until hasChanges becomes true. Both paths synchronously execute the removed key-array sorting; provider and filesystem operation counts are unchanged. Static call-path evidence establishes CPU/allocation savings without relying on PR benchmark claims.",
+      "Confidence": 0.97
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "serialization-allocation",
+      "synchronous-ui-work",
+      "cache-lifecycle"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Persist active/pending chat requests and draft/index metadata during periodic saves, session disposal, and shutdown.",
+        "CriticalPath": "ChatService.saveState synchronously updates and flushes index metadata, then schedules session-file persistence. ChatSessionStore.writeSession invokes ChatSessionOperationLog.write, whose snapshot extraction and equality comparisons execute synchronously before any filesystem await. Disposal awaits storeSessions and shutdown joins the outstanding save; periodic file persistence is otherwise asynchronous to the initiating save notification.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/objectMutationLog.ts:value.extract and ObjectMutationLog.write",
+            "Operation": "Clone serializable object-valued fields, compare snapshots, and stringify initial or incremental log entries.",
+            "Cardinality": "Object-valued primitive adapters clone during extraction for each saved session; stringify a full snapshot on cold/compaction saves, incremental entries on changes, and no entries for a warm unchanged log save. Recursive equality visits only compared, non-short-circuited fields.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical extraction, cloning, and output serialization counts, but every recursively visited object collected two key arrays, sorted both, and recursively compared those key arrays.",
+            "CriticalPathEffect": "Synchronous renderer work precedes completion of log preparation and issuance of the file write."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:writeSession",
+            "Operation": "Write/append the prepared session log, or write a complete flat JSON session when log storage is disabled.",
+            "Cardinality": "Zero or one logical writeFile call per session in log mode, depending on whether data.byteLength is nonzero; one per session in flat mode. References do not cause individual filesystem calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same conditional writeFile calls and parallelism; the diff only changes CPU work preparing equality results.",
+            "CriticalPathEffect": "Awaited before confirming the log snapshot and completing the queued session save."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/chat/common/model/chatSessionStore.ts:internalGetIndex, setIndexEntry, flushIndexIfChanged, updateAndFlushIndexSync",
+            "Operation": "Read cached storage text and parse the index on first access; serialize/store the index only when dirty.",
+            "Cardinality": "One storage get/parse on first index access. Zero or one store per flush depending on indexDirty, including cold normalization. Metadata comparisons occur per local/external session; trimming changes only the in-memory index and does not issue deletion I/O on this path.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical cache, dirty-bit gating, and storage call counts. Equality previously sorted both key lists for each compared metadata object.",
+            "CriticalPathEffect": "The synchronous save-state index flush must happen before the storage service's subsequent database flush; queued saves also check the index after session writes."
+          }
+        ],
+        "ScalingInput": "S live stored sessions, their unsealed requests, and N nested objects/references in compared fields. Completed/cancelled/failed requests with matching identity are sealed and skip non-key diffing. Primitive-value adapters deep-clone object values, so unchanged active snapshots still reach recursive equality rather than reference-identity short circuits.",
+        "EffectiveConcurrency": "The store-wide Sequencer serializes save batches and transitions. Each batch starts session writes with Promise.all, permitting up to S outstanding file writes, while synchronous extraction/comparison still runs on one JavaScript thread. The diff changes neither queueing nor concurrency.",
+        "CacheBehavior": "The index is loaded/parsed once into indexCache; absent or invalid indices become cached empty indices rather than repeated misses. The operation log retains the confirmed prior snapshot. Cold saves and compaction emit a complete initial snapshot without equality diffing. Warm saves compare against the confirmed snapshot; unchanged log saves emit an empty buffer and skip the file write. The new key array and optional Set are comparison-local and are not retained across calls.",
+        "MechanismConfidence": "High: traced the save entry points, sealed-request suppression, cloning adapters, diff invocation, file-write gate, index cache, and Sequencer implementation.",
+        "MagnitudeUncertainty": "Actual request/reference counts, snapshot shapes, save frequency, and renderer durations are not measured here; PR benchmark claims are not treated as independently established measurements.",
+        "Verdict": "No introduced performance regression established. The change removes repeated sorting and key-array work on warm comparisons, without adding persistence calls, defeating sealing, or retaining state. Recorded the concrete removed mechanism through report_regression_fix."
+      },
+      {
+        "Scenario": "Resolve/select language models and refresh provider metadata used by the model picker.",
+        "CriticalPath": "selectLanguageModels awaits vendor resolution. A vendor resolution may await extension activation, a provider batch, configuration-secret reads, and further configured-group batches, then synchronously compares/cache-updates metadata before returning or notifying listeners.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadLanguageModels.ts:$registerLanguageModelProvider/provideLanguageModelChatInfo; src/vs/workbench/api/common/extHostLanguageModels.ts:$provideLanguageModelChatInfo",
+            "Operation": "Request a batch of model metadata from the extension host, map the provider's metadata, and return the batch.",
+            "Cardinality": "For extension-host providers, one RPC per actual provideLanguageModelChatInfo invocation: one groupless call plus applicable group calls, not one RPC per model. Serialization payload scales with returned metadata size.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same batch RPC cardinality, grouping, metadata serialization, and scheduling. Only the subsequent local equality algorithm changes.",
+            "CriticalPathEffect": "Awaited before metadata comparison, cache publication, and selector completion."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/workbench/contrib/chat/common/languageModels.ts:_resolveAllLanguageModels and _resolveConfiguration",
+            "Operation": "Activate an unregistered provider's extension if needed and resolve configured secret values through secret storage.",
+            "Cardinality": "Activation is attempted only when the provider is not registered. Secret-storage get calls equal the number of decodable secret-valued configured properties in groups requiring configuration resolution, not the number of models.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical activation and secret-read conditions, counts, and awaits. No provider/network/subprocess operation is introduced by objects.equals.",
+            "CriticalPathEffect": "Awaited before the relevant provider batch. Reads are serial inside each configuration loop."
+          }
+        ],
+        "ScalingInput": "V requested vendors; one groupless provider batch plus G applicable configured-group batches per vendor. Groups without a configuration schema reuse a nonempty groupless result. Equality executes once per unique accepted model identifier on warm refreshes only until the first detected change; cold resolutions skip equality through hasChanges short-circuiting.",
+        "EffectiveConcurrency": "SequencerByKey permits one active resolution per vendor, while different vendors can resolve concurrently via Promise.all. Group provider calls and individual secret reads are awaited serially within a vendor. Coalescing joins matching queued resolutions, not an already-dequeued active resolution. Equality itself is synchronous.",
+        "CacheBehavior": "The prior model cache supplies metadata for comparison but does not suppress provider refresh calls. Identical metadata references short-circuit immediately; fresh equivalent metadata is deeply compared. Matching pending requests coalesce by vendor/provider/silent state; the pending entry is removed when execution starts. Missing providers return after activation and may be retried by later requests, unchanged by this PR.",
+        "MechanismConfidence": "High: traced unique-identifier filtering, cold/warm hasChanges short circuits, group reuse, the RPC bridge, configuration reads, queued-resolution matching, and per-vendor SequencerByKey behavior.",
+        "MagnitudeUncertainty": "Provider implementations can perform opaque external work, and metadata size/model counts vary. Their internals and end-user durations are not established by this static review; the diff does not change their invocation counts.",
+        "Verdict": "No introduced performance regression established. Equivalent fresh warm metadata avoids the previous per-object key sorts; local comparison does not amplify provider calls or cross-vendor concurrency."
+      },
+      {
+        "Scenario": "Compare object-valued settings and other in-memory data with equal, reordered, inherited, missing, or unequal keys.",
+        "CriticalPath": "ConfigurationModel comparison synchronously compares values for shared configuration keys; affectsConfiguration with overrides may compare previous/current resolved section values before returning to event consumers. The changed helper performs no asynchronous boundary operations.",
+        "ExpensiveBoundaries": [],
+        "ScalingInput": "Shared setting keys and the visited nested value graph; K enumerable properties per visited non-identical object. Array length/reference/primitive short circuits remain. New enumeration-order value traversal can change the location of an early exit, but no concrete scaling regression on a realistic traced caller was established.",
+        "EffectiveConcurrency": "Synchronous recursion within the caller's JavaScript execution. No new scheduling, background task, fan-out, or retained collection.",
+        "CacheBehavior": "Equality has no persistent cache. It allocates one key array per visited object and at most one Set for that object's out-of-order/missing-key check. Same-order keys avoid the Set. Previous configuration parsing is lazy and cached by the surrounding event; no invalidation or negative-cache behavior changes.",
+        "MechanismConfidence": "High for the algorithm and synchronous in-memory configuration call paths; insufficient evidence for any adverse early-exit-order candidate, so none is reported.",
+        "MagnitudeUncertainty": "Arbitrary setting shapes and key order affect short-circuit position and temporary allocation; no timing claim is made for every small-object or reordered-key case.",
+        "Verdict": "No high-confidence performance regression. The relevant diff and added tests preserve order-independent enumerable-key comparison while replacing sorting with bounded local enumeration/membership checks. Existing unrelated configuration comparison costs are out of scope."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across the full two-file inventory and all diff pages against base 25119fd268a19c2bac50d914986572ce5d4aaa5d. Traced chat persistence, model refresh, and in-memory configuration comparisons, including cache/short-circuit effects and effective boundary cardinality/concurrency. No qualifying introduced performance findings. Recorded one concrete sorting-removal performance fix with base-line blame provenance. Static read-only review; no runtime measurements asserted."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-23T09:28:14.429993811Z",
+    "CompletedAt": "2026-12-23T09:34:24.146928502Z",
+    "WallClockMilliseconds": 369716,
+    "ModelCalls": 12,
+    "InputTokens": 402177,
+    "OutputTokens": 7011,
+    "TotalTokens": 409188,
+    "ReasoningTokens": 2270,
+    "CacheReadTokens": 344195,
+    "CacheWriteTokens": 57946,
+    "APIDurationMilliseconds": 158403,
+    "ToolCalls": 52,
+    "NanoAIUnits": 24946650000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 344195,
+      "cache_write": 57946,
+      "input": 36,
+      "output": 7011
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
