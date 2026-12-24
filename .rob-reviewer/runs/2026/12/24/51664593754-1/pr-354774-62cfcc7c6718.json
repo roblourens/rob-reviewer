@@ -1,0 +1,328 @@
+{
+  "PullRequest": {
+    "Number": 354774,
+    "Title": "CLI: remove the redundant futures facade",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\r\n* Read our Pull Request guidelines:\r\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\r\n* Associate an issue with the Pull Request.\r\n* Ensure that the code is up-to-date with the `main` branch.\r\n* Include a description of the proposed changes and how to test them.\r\n--\u003e\n\nThe CLI uses only APIs that `futures` re-exports from `futures-util`. Import those APIs directly and enable `io` for the HTTP stream adapter and `sink` for WebSocket writes. This removes the `futures` crate and unused channel feature dependencies without adding packages or changing any retained versions or checksums.\n\n### Validation\n\nFrom `cli` on Windows:\n\n- `cargo tree --offline --locked --target x86_64-pc-windows-msvc --prefix none --format '{p} {f}' --no-dedupe` — passed. Repeated with `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`; all three graphs dropped `futures`.\n- `cargo build --locked --offline -p futures-util -p tokio -p tokio-util -p tokio-tungstenite` — passed.\n- `cargo test --locked --offline --lib --quiet` — blocked before tests ran: `openssl-sys` could not find the OpenSSL development files. Six existing synchronization and discovery tests passed in isolation with `rustc --test`, as did two standalone checks covering stream I/O, sinks and future combinators.\n- `cargo fmt --all -- --check` — reports existing formatting differences. Comparing each edited file against the base showed no new differences.\n- `git diff --check` — passed.",
+    "URL": "https://github.com/microsoft/vscode/pull/354774",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "1e006e43601fb480563f8963045818048b153eb5",
+    "HeadRef": "dmitrivMS/dependency-audit-dec24-0a7a",
+    "HeadSHA": "62cfcc7c671858854caa8e9b795987f0cc2fc025",
+    "CreatedAt": "2026-12-24T16:10:43Z",
+    "UpdatedAt": "2026-12-24T16:15:55Z",
+    "MergedAt": null,
+    "Labels": [
+      "debt",
+      "engineering",
+      "dependencies"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "concurrency-burst",
+      "repeated-work",
+      "serialization-allocation",
+      "cache-lifecycle",
+      "eager-work",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "missing-coalescing"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "CLI dependency resolution and command startup",
+        "CriticalPath": "main awaits command(), which boxes run() once, parses arguments, resolves launcher paths, and dispatches the command. The import change does not move any work onto startup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "cli/src/state.rs: LauncherPaths::migrate, new_for_path, new_without_replacements",
+            "Operation": "Check launcher directories, optionally rename the old directory or create the new one, and remove two legacy cache directories.",
+            "Cardinality": "A fixed set of directory operations per startup; recursive cleanup cost depends on legacy contents.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same calls occurred before dispatch; changing LocalBoxFuture's import does not change allocation or filesystem behavior.",
+            "CriticalPathEffect": "These synchronous operations precede command dispatch."
+          }
+        ],
+        "ScalingInput": "One boxed command future per invocation; launcher-directory migration and cleanup depend on the existing directory state.",
+        "EffectiveConcurrency": "A single command future is awaited on the unchanged Tokio runtime. Release optimization, LTO, and codegen settings are unchanged.",
+        "CacheBehavior": "Existing launcher paths skip migration/creation. Cargo.lock retains futures-util 0.3.31 and its checksum; the removed futures facade previously depended on that same package. No runtime cache is added or invalidated.",
+        "MechanismConfidence": "High: every source hunk is a namespace substitution to an API previously re-exported by futures; the lockfile removes the facade and unused channel dependency edges without changing the retained implementation version.",
+        "MagnitudeUncertainty": "No runtime profiling or target-specific compilation was performed; a compile-time dependency reduction alone is not evidence of fixing a concrete runtime regression.",
+        "Verdict": "No reportable regression: no additional allocation, initialization, scheduling, or boundary call is introduced."
+      },
+      {
+        "Scenario": "HTTP downloads and cached server/CLI installation",
+        "CriticalPath": "A cache miss waits for the per-name file lock, invokes the existing creator, streams the response into a file, and publishes the staged directory. A cache hit returns the existing path without invoking the creator.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "cli/src/util/http.rs: ReqwestSimpleHttp::make_request",
+            "Operation": "Send an HTTP request and expose its response bytes through map_err, into_async_read, and Tokio compatibility adaptation.",
+            "Cardinality": "One request per make_request invocation, not one per response chunk; cache-hit creation does not invoke the creator.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same request and streaming adapters were used through futures re-exports; the new io feature preserves the adapter implementation.",
+            "CriticalPathEffect": "Request and response reads are awaited by download consumers."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "cli/src/download_cache.rs: DownloadCache::create; cli/src/util/http.rs: download_into_file; cli/src/util/io.rs: copy_async_progress",
+            "Operation": "Acquire an entry lock, manage staging directories, create and write the download file, rename it, and update LRU state.",
+            "Cardinality": "One creator for a successfully published cache name; file writes scale with bytes through an unchanged 8 KiB copy buffer. Lock contention and rename retry schedules are unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical cache checks, locks, streaming writes, retries, and staging cleanup; only the Future trait and error/stream adapter paths changed.",
+            "CriticalPathEffect": "Installation waits for publication; same-name callers wait or return once the target exists."
+          }
+        ],
+        "ScalingInput": "Downloaded bytes and number of distinct cache names; concurrent requests for the same name share the filesystem lock.",
+        "EffectiveConcurrency": "Serialized creation per cache name, with different names able to proceed independently; download reads and writes retain backpressure.",
+        "CacheBehavior": "Warm cache bypasses creation; cold same-name requests recheck existence under the file lock. The five-entry LRU target, failure handling, and cancellation cleanup are unchanged.",
+        "MechanismConfidence": "High: creation control flow is unchanged, and HTTP adapter calls use the same retained futures-util version.",
+        "MagnitudeUncertainty": "Download sizes, storage speed, contention, and network latency vary; there is no changed mechanism to attribute those existing costs to this PR.",
+        "Verdict": "No reportable regression: no eager buffering, duplicated downloads, increased I/O, or changed cache/resource lifetime."
+      },
+      {
+        "Scenario": "Agent-host discovery and code agent ps/logs/stop",
+        "CriticalPath": "Automatic discovery reads the registry and awaits all reachability checks. ps then queries live hosts concurrently; human output is incremental and JSON waits for all outcomes. logs/stop return the first matching host and drop remaining probes.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "cli/src/tunnels/agent_host_registry.rs: read_registry, read_entry_files, entry_publish_time",
+            "Operation": "Read and validate legacy/per-instance metadata, prune dead entries, and stat live entries for ordering.",
+            "Cardinality": "Read each registry file, deduplicate identities before reachability, and stat each reachable identity with a legacy fallback if necessary.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical reads, pruning, identity deduplication, and sorting.",
+            "CriticalPathEffect": "Registry reads precede probing; publish-time lookup precedes returning the ordered live list."
+          },
+          {
+            "Kind": "network/IPC",
+            "Location": "cli/src/tunnels/agent_host_registry.rs: endpoint_is_reachable and list_live_endpoints",
+            "Operation": "Attempt a TCP or socket/named-pipe connection with the existing timeout, then immediately drop the connection.",
+            "Cardinality": "One reachability attempt for each of E deduplicated PID-live identities, all joined concurrently.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "futures::future::join_all already performed the same E concurrent attempts; futures_util::future::join_all is the same implementation.",
+            "CriticalPathEffect": "Discovery awaits all reachability results before querying hosts."
+          },
+          {
+            "Kind": "network/IPC and serialization",
+            "Location": "cli/src/commands/agent_discovery.rs: probe_host, resolve_first_match; cli/src/commands/agent_ps.rs: query_host_sessions, list_sessions; cli/src/commands/agent.rs: request_with_auth",
+            "Operation": "Connect using WebSocket/AHP and query session catalogs, optionally authenticating and retrying.",
+            "Cardinality": "One client per queried live host; ps issues sequential page requests per host, totaling sum(P_h). Session search issues one catalog request per probe and can cancel unfinished probes on a match. Authentication failures may add the existing single retry.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical FuturesUnordered scheduling, early return, paging, request serialization, authentication lock, and retry behavior.",
+            "CriticalPathEffect": "ps human output can progress per completed host; JSON waits for all. Session search waits only until a match, or until all probes fail to match."
+          }
+        ],
+        "ScalingInput": "E unique PID-live endpoint identities after legacy/per-entry deduplication, H reachable hosts, and P_h session pages for each queried host.",
+        "EffectiveConcurrency": "Reachability runs concurrently across E identities; catalog queries run concurrently across H hosts, with sequential paging per host. Authentication branches are globally serialized, but retried RPCs occur outside the authentication lock.",
+        "CacheBehavior": "Registry reachability is not cached and is rechecked per discovery invocation. Existing credential caching and the global authentication mutex prevent competing login flows. No positive or negative cache behavior changes.",
+        "MechanismConfidence": "High: only imports and join_all's namespace change; cardinality, cancellation, authentication serialization, and output accumulation remain unchanged.",
+        "MagnitudeUncertainty": "Host counts, session pages, and slow/unreachable endpoints affect existing latency, but no increased fan-out or waiting is introduced.",
+        "Verdict": "No reportable regression: existing per-host work must not be reported as new fan-out."
+      },
+      {
+        "Scenario": "Agent WebSocket transport and bidirectional selection-gateway forwarding",
+        "CriticalPath": "The client establishes TCP/socket/relay and WebSocket/AHP sessions. Gateway forwarding awaits each frame send in its direction; either direction ending cancels both forwarding loops before the bounded close send.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network/IPC",
+            "Location": "cli/src/commands/agent.rs: connect_ws, connect_ws_over_socket, WsTransport::send/recv; cli/src/tunnels/agent_host.rs: proxy_gateway_frames, forward_gateway_frames, send_gateway_close",
+            "Operation": "Establish transport sessions and read/send WebSocket frames over TCP, raw sockets, or named pipes.",
+            "Cardinality": "One session per connection and one send per forwarded non-close frame; close forwarding retains the five-second timeout.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same SinkExt/StreamExt methods, split stream/sink implementation, per-frame sends, independent forwarding, and timeout.",
+            "CriticalPathEffect": "Handshake is required before communication; each direction preserves send backpressure while the opposite direction progresses independently."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "cli/src/commands/agent.rs: WsTransport::send/recv",
+            "Operation": "Serialize parsed transport messages to JSON and convert received text/binary frames into transport messages.",
+            "Cardinality": "One existing conversion per applicable message, proportional to message bytes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical serialization and payload copies; changing the extension-trait imports does not add transformations.",
+            "CriticalPathEffect": "Conversions occur before send or return from recv."
+          }
+        ],
+        "ScalingInput": "Active connections, frame count, frame bytes, and peer backpressure.",
+        "EffectiveConcurrency": "Two independently polled gateway directions via tokio::select!, with sequential awaited writes per direction and cancellation when either completes.",
+        "CacheBehavior": "No frame cache is introduced. Existing transport guard keeps the relay session alive for the client lifetime; retention and close ownership are unchanged.",
+        "MechanismConfidence": "High: changed generic bounds and extension-trait imports refer to the same core Stream/Sink traits and futures-util implementations previously re-exported.",
+        "MagnitudeUncertainty": "Frame sizes and traffic rates are workload-dependent; no throughput measurements were collected.",
+        "Verdict": "No reportable regression: no new frame copies, serialization, buffering, cross-direction blocking, or retained connections."
+      },
+      {
+        "Scenario": "Command-shell and singleton RPC serving",
+        "CriticalPath": "The command shell accepts connections and polls their serve_stream futures. Singleton RPC remains independently spawned while select races its completion with tunnel serving. Async RPC dispatch awaits its callback before returning a serialized response.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network/IPC",
+            "Location": "cli/src/commands/tunnels.rs: command_shell; cli/src/tunnels/singleton_server.rs: serve_singleton_rpc; cli/src/json_rpc.rs: start_json_rpc",
+            "Operation": "Bind/accept TCP or socket/named-pipe connections and read/write RPC messages.",
+            "Cardinality": "One accepted stream per client, with existing writes per response or notification; command-shell port-range probing remains one bind attempt per tested port until success.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same listener selection, port probing, client futures, independent RPC task, and completion race.",
+            "CriticalPathEffect": "Clients require accept/handshake and response writes. Singleton RPC continues progressing during tunnel restarts."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "cli/src/rpc.rs: RpcBuilder::register_async; cli/src/json_rpc.rs: JsonRpcSerializer and start_json_rpc",
+            "Operation": "Deserialize requests, box async callbacks, and serialize responses.",
+            "Cardinality": "One existing callback future and response serialization per applicable RPC; cost scales with payload bytes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same BoxFuture/FutureExt implementation and callback flow, with the same eight-message response channel.",
+            "CriticalPathEffect": "Response awaits callback completion; the existing bounded response channel applies backpressure."
+          }
+        ],
+        "ScalingInput": "Accepted clients, in-flight RPCs, and serialized request/response bytes.",
+        "EffectiveConcurrency": "Command-shell clients are polled through FuturesUnordered; singleton connections and async RPC handlers retain their existing spawned tasks. Response writes remain serialized by the connection loop.",
+        "CacheBehavior": "The shared active-agent-host future remains lazy and coalesces initialization once per serve lifetime (cli/src/tunnels/control_server.rs). No new cache or eager supervisor creation is introduced.",
+        "MechanismConfidence": "High: import substitutions do not alter boxed future layout, lazy Shared initialization, select semantics, task creation, or channel limits.",
+        "MagnitudeUncertainty": "Concurrent client/RPC volume and callback cost are unmeasured; existing resource scaling is not amplified by the diff.",
+        "Verdict": "No reportable regression: unchanged initialization coalescing, per-client concurrency, and serialization."
+      },
+      {
+        "Scenario": "Remote subprocess spawning and exit reporting",
+        "CriticalPath": "handle_spawn_cli spawns and authenticates a child, then wait_for_process_exit concurrently drains required output pipes and waits for process exit while polling input copy. Reporting waits for required output copies and child exit.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "cli/src/tunnels/control_server.rs: handle_spawn_cli and get_joined_result",
+            "Operation": "Spawn a requested child, authenticate it, and await process exit.",
+            "Cardinality": "One child per spawn request; no per-pipe or per-byte subprocess multiplication.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same child spawn and wait; join_all previously came from futures' re-export.",
+            "CriticalPathEffect": "Child startup/authentication precedes attachment; exit reporting waits for process completion and required output drainage."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/tunnels/control_server.rs: handle_spawn_cli, wait_for_process_exit",
+            "Operation": "Copy protocol input/output and logs across child stdio and duplex streams.",
+            "Cardinality": "Up to three copy paths per child, with byte-proportional I/O; log copying remains independently spawned during authentication.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical pipe setup, boxing, join_all, tokio::join!, and select placement.",
+            "CriticalPathEffect": "Output copying and process waiting overlap; required outputs drain before returning the exit result."
+          }
+        ],
+        "ScalingInput": "Spawn requests and child stdin/stdout/stderr byte volume; each child has at most two blocking copy futures and one input copy future.",
+        "EffectiveConcurrency": "Input/output copies overlap with process.wait; no new global limiter or burst is introduced, and each request's copy cardinality remains fixed.",
+        "CacheBehavior": "No subprocess cache; copy futures and child ownership remain scoped to the request, with unchanged failure cleanup.",
+        "MechanismConfidence": "High: type alias and function namespace substitutions leave all subprocess/pipe work and wait dependencies unchanged.",
+        "MagnitudeUncertainty": "Child duration and output volume vary; no changed latency mechanism exists.",
+        "Verdict": "No reportable regression: no additional processes, pipe copies, or serialization of formerly concurrent work."
+      },
+      {
+        "Scenario": "Shutdown monitoring, process-tree termination, and bridge disposal",
+        "CriticalPath": "Shutdown monitoring waits in the background until the first valid signal. Termination enumerates descendants then kills them; multiplexer disposal joins available bridge close operations.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem/other expensive boundary",
+            "Location": "cli/src/tunnels/shutdown_signal.rs: ShutdownRequest::wait; cli/src/util/machine.rs: wait_until_process_exits, wait_until_exe_deleted",
+            "Operation": "Poll a specific process or executable existence at the existing two-second interval.",
+            "Cardinality": "One poll per configured monitor per interval until shutdown or completion.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same monitors and cadence; filter_map(ready) and the unit receiver's pending future are unchanged implementations.",
+            "CriticalPathEffect": "Background monitoring is off the normal request critical path; a matching signal initiates shutdown."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "cli/src/util/command.rs: kill_tree",
+            "Operation": "On non-Windows, enumerate descendants with pgrep and issue kill commands; Windows retains taskkill.",
+            "Cardinality": "N sequential pgrep lookups followed by N concurrent kill tasks for the discovered tree; Windows uses one taskkill invocation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same traversal, spawned kill tasks, and join_all existed before the import change.",
+            "CriticalPathEffect": "kill_tree completion waits for enumeration and the kill tasks."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "cli/src/tunnels/server_multiplexer.rs: dispose; cli/src/tunnels/server_bridge.rs: close",
+            "Operation": "Shut down available bridge pipe write halves.",
+            "Cardinality": "One close for each available bridge among B records; in-flight write loops retain their existing separate close ownership.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical bridge filtering, ownership transfer, join_all scheduling, and pipe shutdown.",
+            "CriticalPathEffect": "dispose awaits its joined close operations; writes remain ordered per bridge."
+          }
+        ],
+        "ScalingInput": "Small configured shutdown-signal set, monitored process lifetime, N process-tree nodes, and B registered bridges available to close.",
+        "EffectiveConcurrency": "Signal waits are concurrently polled; process discovery is sequential and kills are concurrent; bridge close operations are concurrent. Existing per-bridge write-loop serialization remains intact.",
+        "CacheBehavior": "No monitoring or termination cache. Barrier signaling, cancellation of remaining signal futures, bridge removal, and cleanup ownership are unchanged.",
+        "MechanismConfidence": "High: only futures namespace references change; monitoring intervals, subprocess multiplicity, lifecycle ownership, and disposal scheduling remain visible and unchanged.",
+        "MagnitudeUncertainty": "Large process trees or many bridges may make existing cleanup costly, but this PR does not increase their cost or frequency.",
+        "Verdict": "No reportable regression: no new polling, cleanup bursts, orphaned resources, or retention."
+      },
+      {
+        "Scenario": "Dev-tunnel connection and access-token lifecycle",
+        "CriticalPath": "Tunnel client connection looks up the requested tunnel, establishes the relay and port channel, then handshakes WebSocket/AHP. Hosting refreshes a token, connects the relay, publishes the endpoint, and concurrently watches handle completion, token validity, and shutdown.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "cli/src/tunnels/dev_tunnels.rs: get_tunnel_with_connect_scope, connect_to_tunnel_port",
+            "Operation": "Call list_all_tunnels with label filters and limit 1, get the selected tunnel with connect scope, connect the relay, and open the requested port.",
+            "Cardinality": "One SDK list operation and one selected-tunnel get operation per connection workflow, followed by relay/port setup. Internal SDK pagination is not visible in the repository.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same SDK operations, grouping, and sequence; changing FutureExt/TryFutureExt imports does not add service calls.",
+            "CriticalPathEffect": "These operations are sequential prerequisites to port communication."
+          },
+          {
+            "Kind": "network",
+            "Location": "cli/src/tunnels/dev_tunnels.rs: LookupAccessTokenProvider::refresh_token, ActiveTunnelManager::spawn_tunnel and kill",
+            "Operation": "Consume the initial token or fetch the host-scoped token, connect/reconnect the relay, and unregister on shutdown.",
+            "Cardinality": "Initial cached token avoids a lookup once; subsequent refresh attempts may issue one get_tunnel each. Reconnect attempts retain the existing five-to-120-second backoff.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical one-shot initial-token cache, relay mutex, backoff, background task, and shutdown flow.",
+            "CriticalPathEffect": "Token acquisition and relay connection precede endpoint availability. Static keep_alive remains permanently pending and performs no refresh work."
+          }
+        ],
+        "ScalingInput": "Requested tunnel connections, active tunnel lifetimes, and reconnect attempts; not the number of all returned tunnel records.",
+        "EffectiveConcurrency": "One background manager per active tunnel; refresh/connect steps are sequential, relay access is mutex-protected, and handle/keep-alive/shutdown futures are raced concurrently.",
+        "CacheBehavior": "Static tokens return the stored token and use pending().boxed() for keep-alive; lookup tokens retain the one-use initial-token optimization. Endpoint watch state and credential maintenance are unchanged.",
+        "MechanismConfidence": "High: pending, boxed future, and error-mapping references change namespaces only; no changed service-call frequency or scheduling.",
+        "MagnitudeUncertainty": "Network delays and SDK-internal behavior are unmeasured, but no boundary or placement change is introduced.",
+        "Verdict": "No reportable regression: no increased network fan-out, polling, credential work, or relay retention."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 19 changed files and every diff page against base 1e006e43601fb480563f8963045818048b153eb5. Source changes replace futures re-exports with direct futures-util references; retained runtime implementation versions/checksums and all traced scheduling, cardinality, streaming, caching, and cleanup behavior are unchanged. No high-confidence introduced performance issues and no concrete performance-regression fix requiring blame provenance were established. Read-only static review; no runtime measurements or external SDK/crate source execution."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-24T20:52:47.178347297Z",
+    "CompletedAt": "2026-12-24T20:55:30.428374296Z",
+    "WallClockMilliseconds": 163250,
+    "ModelCalls": 9,
+    "InputTokens": 404031,
+    "OutputTokens": 7318,
+    "TotalTokens": 411349,
+    "ReasoningTokens": 885,
+    "CacheReadTokens": 331707,
+    "CacheWriteTokens": 72297,
+    "APIDurationMilliseconds": 135280,
+    "ToolCalls": 63,
+    "NanoAIUnits": 28714720000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 331707,
+      "cache_write": 72297,
+      "input": 27,
+      "output": 7318
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
