@@ -1,0 +1,256 @@
+{
+  "PullRequest": {
+    "Number": 354724,
+    "Title": "workbench: compile desktop startup modules in parallel",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\r\n* Read our Pull Request guidelines:\r\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\r\n* Associate an issue with the Pull Request.\r\n* Ensure that the code is up-to-date with the `main` branch.\r\n* Include a description of the proposed changes and how to test them.\r\n--\u003e\n\nRelated to [#336928](https://github.com/microsoft/vscode/issues/336928). This targets a reproducible renderer slowdown, **not** the separate 14-second main-process stall reported after reboot.\n\nThe packaged desktop workbench grew from 19.4 MB in 1.138.0 to 27.4 MB on `main`. On a fresh profile, V8 parsed and compiled the whole module on one background thread before the workbench could start. This cost applied even with AI features disabled.\n\nThe desktop build now puts the first two imports (the editor and extension host contributions) in a shared module. `modulepreload` lets Chromium compile both modules concurrently while the existing static import preserves evaluation order after window setup. The build keeps one stylesheet, checks both scripts for encoding and integrity, and shares the private-field name counter so a subclass cannot overwrite a parent field across modules.\n\n### Local measurements\n\nOn Windows 11 x64, median time to workbench ready dropped **199 ms** on fresh profiles with AI and extensions disabled, recovering **71%** of the 280 ms gap from 1.138.0. With default AI settings and built-in extensions enabled, the improvement was **171 ms**.\n\n| Configuration | Build | Fresh workbench import | Fresh workbench ready | Relaunch ready |\n| --- | --- | ---: | ---: | ---: |\n| AI and extensions disabled | 1.138.0 | 744 ms | 1,587 ms | 929 ms |\n| AI and extensions disabled | `main` | 960 ms | 1,867 ms | 967 ms |\n| AI and extensions disabled | This PR | 751 ms | 1,668 ms | 948 ms |\n| Default AI and built-in extensions | `main` | 944 ms | 2,043 ms | 972 ms |\n| Default AI and built-in extensions | This PR | 749 ms | 1,873 ms | 960 ms |\n\nEach row covers six fresh profiles and one relaunch per profile, with build order rotated (60 launches). Both Code OSS packages used the same executable and [base revision](https://github.com/microsoft/vscode/commit/dd131e0a25ea0aba8eff7aeb305bde323beeed40). Separate Chromium traces confirmed overlapping V8 compilation on two threads and code-cache reuse on relaunch. These are local empty-window measurements, not post-reboot timings.\n\n### Validation\n\n- Windows x64 minified packaging passed. The ordered source lists, stylesheet and localization messages matched the unsplit build.\n- 145 focused tests passed, including preload targets, source order, encoding and cross-module private fields. Compilation, build type checking, layer checks and staged hygiene passed.\n- `pnpm run hygiene` stopped on a duplicated Windows drive prefix in the existing Gulp package check. The package checks passed separately using native Windows paths.\n\n[Manual verification steps](https://github.com/microsoft/vscode/issues/336928#issuecomment-8018790697)\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354724",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "dd131e0a25ea0aba8eff7aeb305bde323beeed40",
+    "HeadRef": "agents/desktop-startup-perf",
+    "HeadSHA": "bffb191630d92a2f1c6810284bcef746ab33a3c5",
+    "CreatedAt": "2026-12-24T03:16:34Z",
+    "UpdatedAt": "2026-12-24T05:04:10Z",
+    "MergedAt": null,
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "perf",
+      "perf-startup"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "build/next/bundle.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 53,
+      "BasePath": "build/next/index.ts",
+      "BaseLine": 570,
+      "IntroducingPath": "build/next/index.ts",
+      "IntroducingCommit": "73dcb4734daa1918b601c7d4c01305d06822130d",
+      "MechanismFamily": "synchronous-ui-work",
+      "PerformanceCategory": "startup",
+      "Mechanism": "Single-entry desktop bundling combined the editor, extension-host contributions, and remaining workbench into one compilation unit. On a cold code cache, awaited workbench import could not finish until that entire unit had been parsed and compiled, preventing independent compilation of the core and remaining workbench.",
+      "Symptom": "Cold desktop startup waits for compilation of the combined workbench script before workbench initialization can begin; the cost scales with the aggregate bundled startup JavaScript.",
+      "FixedBehavior": "Emit core and main as two startup modules and preload both so their fetching and compilation can overlap, while the static dependency retains core-before-main evaluation after window configuration. The same renderer module URLs allow the eventual import to consume the preloaded modules.",
+      "Evidence": "The base bundler called esbuild.build for the single desktop entry with bundle:true and no splitting. That entry imports workbench.common.main, including editor.all and extensionHost.contribution and their large transitive graphs. workbench.ts:518 awaits that module import before calling result.main(configuration) at line 754, putting compilation of the combined script on the startup critical path. The changed bundle.ts:53 enables splitting with a second entry selecting the core graph, and workbench.html:73-74 preloads both resulting module URLs. The new source-order comparison covers the same source graph rather than omitting required startup work. Blame identifies the introducing single-entry bundling implementation. The scheduling improvement is established statically; no timing measurements were independently collected.",
+      "Confidence": 0.92
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "synchronous-ui-work",
+      "eager-work",
+      "boundary-fanout",
+      "cache-lifecycle",
+      "serialization-allocation",
+      "repeated-work",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Cold packaged desktop window startup",
+        "CriticalPath": "Window navigation loads workbench.html and its bootstrap. The bootstrap awaits window configuration, installs NLS and globals, then awaits the workbench import before invoking main. Both startup modules can fetch and compile earlier, but their evaluation still follows the static core-before-main dependency.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/code/electron-browser/workbench/workbench.html:73-74; src/vs/platform/protocol/electron-main/protocolMainService.ts:handleResourceRequest",
+            "Operation": "Resolve vscode-file resources through Electron's file protocol and load the core and main JavaScript files.",
+            "Cardinality": "Two startup script resources instead of one; subsequent imports use the same module URLs.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One combined workbench script was requested by the bootstrap's later dynamic import.",
+            "CriticalPathEffect": "Fetching and compilation must finish before workbench import resolves, but now start before bootstrap configuration finishes."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/code/electron-browser/workbench/workbench.ts:resolveWindowConfiguration",
+            "Operation": "Resolve preload-provided window configuration.",
+            "Cardinality": "One configuration resolution per window, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same configuration was awaited before requesting the combined workbench module.",
+            "CriticalPathEffect": "Required before module evaluation and main(configuration), but not before the new preloading."
+          }
+        ],
+        "ScalingInput": "Two startup JavaScript modules per renderer, containing the previously combined editor, extension-host contribution, and remaining workbench source graph. Cost scales with aggregate JavaScript bytes, not installed extension count.",
+        "EffectiveConcurrency": "Two preload requests permit compilation overlap subject to Chromium scheduling. Module evaluation remains ordered on the renderer thread. Window-configuration IPC can overlap preloading.",
+        "CacheBehavior": "On a cold code cache both modules require compilation. Their preload URLs resolve to the same packaged URLs consumed by the eventual import, allowing renderer module-map reuse rather than duplicate evaluation. No application retry loop or new unbounded cache is introduced.",
+        "MechanismConfidence": "High: the build emits two modules, the HTML preloads both, and the bootstrap's awaited import and final main invocation establish startup reachability.",
+        "MagnitudeUncertainty": "No independent runtime timings or Chromium traces were available; compilation overlap and its benefit depend on hardware and code-cache state.",
+        "Verdict": "No high-confidence regression. This splits a required compilation unit rather than adding another copy of the startup graph; the removed serial-compilation mechanism was recorded separately as a regression fix."
+      },
+      {
+        "Scenario": "Warm relaunch, reload, and opening additional packaged desktop windows",
+        "CriticalPath": "Each new renderer still awaits configuration and workbench import. Preloading moves script acquisition earlier without moving service construction or contribution evaluation ahead of configuration.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/code/electron-browser/workbench/workbench.html:73-74; src/vs/code/electron-main/app.ts:543-548",
+            "Operation": "Load the split startup scripts and use the existing Chromium code-cache configuration.",
+            "Cardinality": "Two module resources per new renderer instead of one, with disk/code-cache reuse controlled by Chromium and the OS.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One combined module resource used the same session code-cache configuration.",
+            "CriticalPathEffect": "Cache hits can reduce compilation cost; import completion is still required for initialization."
+          }
+        ],
+        "ScalingInput": "Two startup module URLs per renderer; aggregate renderer work scales with the number of opened windows, not workspace file count.",
+        "EffectiveConcurrency": "At most two startup preload resources per window from this change. Multiple windows can load concurrently as before, and each renderer evaluates its own module graph once.",
+        "CacheBehavior": "The application retains its existing default-session Chromium code-cache directory configuration. Each renderer can reuse its preloaded module entries; persistent code-cache availability across launches remains browser-managed. No new application-level cache keys, invalidation policy, or failure retries are added.",
+        "MechanismConfidence": "High for bounded resource cardinality and unchanged evaluation lifecycle; actual cache effectiveness is runtime-dependent.",
+        "MagnitudeUncertainty": "Actual warm-cache hit rates, memory changes, and simultaneous-window load were not profiled.",
+        "Verdict": "No reportable cache-lifecycle or concurrency regression established. There is one extra resource per renderer, not repeated fetching or evaluation per contribution."
+      },
+      {
+        "Scenario": "Desktop bundling and packaging",
+        "CriticalPath": "The desktop bundle must finish esbuild generation, private-field and NLS processing, source-map updates, script validation, resource copying, and packaging checksums before artifacts are ready. These are build-time operations, not renderer startup work.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "build/lib/esbuild.ts:runEsbuildBundle; build/next/index.ts:bundleEntryPoint",
+            "Operation": "Run the build process and invoke esbuild for entry-point bundling.",
+            "Cardinality": "One existing Node bundle subprocess per target task; no new subprocess per chunk.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same task subprocess and entry-point scheduling were used; the desktop workbench esbuild call had one entry instead of two.",
+            "CriticalPathEffect": "Packaging waits for bundle completion."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "build/next/bundle.ts:bundleDesktopWorkbench; build/next/index.ts:637-712",
+            "Operation": "Read source files, generate and write split modules/maps, and read both startup scripts for encoding validation.",
+            "Cardinality": "Source graph scanning remains within one desktop esbuild invocation. One additional retained JavaScript output and its source map are processed; final startup-script validation reads two scripts instead of one.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same aggregate startup source graph produced one JavaScript module/map and required one startup-script validation read.",
+            "CriticalPathEffect": "All output writes and validation complete before bundling succeeds."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "build/gulpfile.vscode.ts:computeChecksums and packageTask:147",
+            "Operation": "Read and checksum the new core startup file alongside the smaller main startup file.",
+            "Cardinality": "One additional checksum input, with startup JavaScript bytes redistributed between main and core rather than the old main plus another full copy.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Only the combined main startup file was checksummed.",
+            "CriticalPathEffect": "Synchronous packaging checksums must complete before packaging proceeds."
+          }
+        ],
+        "ScalingInput": "The existing fixed entry-point collection and its source graphs. Only the desktop workbench entry now produces two retained JavaScript modules; the selection stub and duplicate stylesheet outputs are discarded.",
+        "EffectiveConcurrency": "Non-mobile entry points still use the existing Promise.all. The desktop helper makes one esbuild build call for its two entries, replacing one previous call. Output rewriting and the two final encoding reads are sequential.",
+        "CacheBehavior": "Each bundle invocation produces fresh outputs. The shared private-name state is one scalar per build result, discarded after output processing; it is not a long-lived cache. Existing configuration replacement caches remain unchanged.",
+        "MechanismConfidence": "High: call counts, output filtering, post-processing ownership, and scheduling are explicit in the reviewed implementation.",
+        "MagnitudeUncertainty": "Build duration, peak esbuild memory, and output-size differences were not measured.",
+        "Verdict": "No actionable performance regression. Additional output bookkeeping is bounded, existing build concurrency is preserved, and no new per-source subprocess or repeated production bundling is introduced."
+      },
+      {
+        "Scenario": "Deferred installation integrity checks in desktop and sessions windows",
+        "CriticalPath": "Integrity work waits for LifecyclePhase.Eventually and is off the workbench-ready critical path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/integrity/electron-browser/integrityService.ts:_isPure and _resolve; src/vs/workbench/services/checksum/electron-browser/checksumService.ts",
+            "Operation": "Invoke the shared-process checksum service for each packaged manifest entry.",
+            "Cardinality": "Twelve checksum requests instead of eleven per service instance; one request each for main and core.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Eleven requests, including one for the combined workbench startup script.",
+            "CriticalPathEffect": "Runs after the Eventually lifecycle barrier and does not gate initial workbench readiness."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/checksum/node/checksumService.ts:checksum",
+            "Operation": "Read file streams to compute installation-integrity checksums.",
+            "Cardinality": "One stream per manifest entry; the two startup streams together cover the redistributed startup JavaScript.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One combined startup script stream instead of separate core and main streams.",
+            "CriticalPathEffect": "Deferred integrity result waits for all streams; initial startup does not."
+          }
+        ],
+        "ScalingInput": "The packaged checksum manifest has twelve entries instead of eleven. The startup JavaScript checksum inputs are now two split files rather than one combined file.",
+        "EffectiveConcurrency": "The existing Promise.all checks manifest entries concurrently through the shared-process checksum service. The diff adds one manifest entry, not one operation per editor or extension.",
+        "CacheBehavior": "IntegrityService retains one isPurePromise per service instance, so repeated callers share the same check. There is no new retry or negative-cache loop.",
+        "MechanismConfidence": "High: the lifecycle barrier, memoized promise, manifest cardinality, IPC registration, and streamed reads are explicit.",
+        "MagnitudeUncertainty": "Deferred read throughput and total byte differences were not measured.",
+        "Verdict": "No reportable regression. The extra fixed request is necessary for the new packaged resource, and the startup script contents are not duplicated by this checksum change."
+      },
+      {
+        "Scenario": "Source-development startup and non-desktop consumers of workbench.common.main",
+        "CriticalPath": "Development windows select workbench-dev.html, which does not contain the new preloads. The moved imports remain static dependencies before other workbench contributions. Production web targets continue through their existing unsplit bundling path; sessions uses its separate common entry.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem/network",
+            "Location": "src/vs/workbench/workbench.common.main.ts:8; src/vs/workbench/workbench.core.main.ts:7-8; src/vs/platform/windows/electron-main/windowImpl.ts:1393-1398",
+            "Operation": "Load the static core import wrapper from local source output or a development server.",
+            "Cardinality": "One additional small wrapper resource for unbundled source consumers, not one extra request per transitive contribution. Bundled web consumers retain their previous resource count.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The common entry directly imported editor.all and extensionHost.contribution without the wrapper resource.",
+            "CriticalPathEffect": "The wrapper is on unbundled module discovery paths; it does not add a heavyweight service call."
+          }
+        ],
+        "ScalingInput": "One new tiny import-wrapper module for unbundled consumers; no additional copy of editor or extension-host contributions. Bundled non-desktop consumers inline that wrapper.",
+        "EffectiveConcurrency": "Existing source-module loading behavior is preserved apart from one wrapper dependency; no new production-web chunk scheduling or sessions-window preload fan-out.",
+        "CacheBehavior": "Normal ESM module caching deduplicates transitive source imports by URL. The desktop preload URLs are not used by the normal development HTML.",
+        "MechanismConfidence": "High: development HTML selection and target-specific bundle dispatch explicitly exclude the proposed large preload fan-out.",
+        "MagnitudeUncertainty": "Development-server latency was not measured; no substantial extra byte volume or multiplying work was found.",
+        "Verdict": "No high-confidence performance regression. A bounded source-wrapper request does not establish a material slowdown, and production non-desktop resource counts are unchanged."
+      },
+      {
+        "Scenario": "Focused startup bundle regression coverage",
+        "CriticalPath": "The startup test awaits a split production-options build, checks preload targets and encoding, then awaits an unsplit comparison build before comparing source order. This affects the test run, not the shipped workbench.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "build/next/test/bundle.test.ts:44-78",
+            "Operation": "Read the desktop source graph through esbuild for split and unsplit builds, and read workbench.html for preload assertions.",
+            "Cardinality": "Two source-graph builds instead of one, plus one small HTML read.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The test built the desktop source graph once to check startup encoding.",
+            "CriticalPathEffect": "The focused test must complete both builds to establish split-versus-unsplit source-order equivalence."
+          }
+        ],
+        "ScalingInput": "Two builds of the real desktop source graph instead of one within this test. Both use empty CSS loading and omit source contents from maps.",
+        "EffectiveConcurrency": "The two full-graph builds in this test are sequential, not a new concurrent compilation burst.",
+        "CacheBehavior": "write:false prevents test product output writes. The two builds do not introduce a persistent result cache; split outputs remain scoped to the comparison test.",
+        "MechanismConfidence": "High: the additional sequential build and its test-only ownership are explicit.",
+        "MagnitudeUncertainty": "The added test duration and peak memory were not measured.",
+        "Verdict": "No actionable regression: the extra bounded comparison directly supports the changed bundling invariant and is not shipped or repeated per source item."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 11 changed files and all diff pages. Traced startup, caches, development and non-desktop paths, build/packaging, deferred integrity I/O, and focused regression coverage. No high-confidence diff-introduced performance findings. Recorded one removed startup compilation bottleneck with blame provenance. Review was static; no independent performance measurements were collected."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-24T15:58:14.86472259Z",
+    "CompletedAt": "2026-12-24T16:03:15.872870048Z",
+    "WallClockMilliseconds": 301008,
+    "ModelCalls": 12,
+    "InputTokens": 587543,
+    "OutputTokens": 8500,
+    "TotalTokens": 596043,
+    "ReasoningTokens": 3136,
+    "CacheReadTokens": 511228,
+    "CacheWriteTokens": 76279,
+    "APIDurationMilliseconds": 199910,
+    "ToolCalls": 60,
+    "NanoAIUnits": 32689230000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 511228,
+      "cache_write": 76279,
+      "input": 36,
+      "output": 8500
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
