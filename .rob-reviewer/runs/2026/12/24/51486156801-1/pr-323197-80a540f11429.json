@@ -1,0 +1,361 @@
+{
+  "PullRequest": {
+    "Number": 323197,
+    "Title": "agentHost: implement Claude truncateSession (Phase 6.7 — Restore Checkpoint + Start Over)",
+    "Body": "## What\n\nImplements `IAgent.truncateSession` for the Claude agent host, so the workbench's **Restore Checkpoint** and **Start Over** actions work end-to-end for Claude sessions (previously a no-op — only Copilot supported it).\n\nThis is **Phase 6.7** of the Claude agent-host roadmap. Full implementation log: `src/vs/platform/agentHost/node/claude/phase6.7-plan.md`; roadmap entry marked done in `src/vs/platform/agentHost/node/claude/roadmap.md`.\n\n## How\n\nTwo flows, both keeping the **same** SDK session id / protocol URI (unlike fork, which mints a new id):\n\n- **Restore Checkpoint (point-restore, `turnId`)** — truncates the conversation in place via the SDK's `resumeSessionAt` option. The protocol turn is resolved to its SDK assistant-envelope uuid (reusing Phase 6.5's `resolveForkAnchorUuid`) and staged as a one-shot anchor the next turn's rebuild applies. The write is **lazy**: if the user restores then walks away without sending, the full pre-restore history is preserved.\n- **Start Over (remove-all, no `turnId`)** — tears down the live subprocess, deletes the on-disk transcript, and recreates a fresh provisional under the same id, preserving the model/agent/permissionMode overlay.\n\n### Notable sub-fixes\n- **Deterministic teardown** — remove-all awaits the subprocess's actual exit (`Query.return()` → the SDK's memoized `cleanup()` → `transport.waitForExit()`) before deleting + respawning the same `--session-id`. Without this, the dying process re-flushed `\u003cid\u003e.jsonl` and the respawn failed with `Session ID … is already in use`.\n- **Rebind consumer-loop handoff** — fixed a pre-existing race (surfaced by truncation) where a post-restore turn could hang because the consumer loop didn't hand off to the rebound query.\n- **Pipeline handle simplification** — collapsed three overlapping query/process handles to two with one clear meaning each: `_warm` (subprocess), `_query` (the stream bound to it, lifetime mirrors `_warm`), and `_needsRebind` as the sole health signal.\n\n## Testing\n\n- **Unit/integration:** 427 Claude tests pass (incl. new coverage for `resumeSessionAt` projection, warm + cold point-restore, warm + cold remove-all, teardown ordering, the rebind handoff, and the post-abort steering guard).\n- **Gates:** typecheck-client, valid-layers-check, eslint, hygiene all clean.\n- **Live E2E (real Claude):** both flows verified — Restore Checkpoint (BANANA/ELEPHANT memory test: model forgot the truncated turn) and Start Over (clean recreate on same id), each across two cycles with zero `already in use` / `stream ended` / `exit-1` / `crashed` errors across an 8-turn session.\n\n🤖 Generated with [Copilot CLI](https://github.com/features/copilot)\n",
+    "URL": "https://github.com/microsoft/vscode/pull/323197",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "TylerLeonhardt",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "cbb3fec2b493db3279655775cdc6a0c52b20c9bd",
+    "HeadRef": "tyleonha/claude-truncate-session",
+    "HeadSHA": "80a540f1142972f84cfcc9d0fb65313c7c4f2672",
+    "CreatedAt": "2026-06-26T19:42:36Z",
+    "UpdatedAt": "2026-08-10T23:32:03Z",
+    "MergedAt": "2026-06-26T20:36:24Z",
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-DEB3CD412246",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "Side": "RIGHT",
+      "Line": 615,
+      "Severity": "medium",
+      "Confidence": 0.99,
+      "ConfidenceRationale": "Both awaited startup call paths and the unconditional pending-anchor rebuild are explicit, and the added cold-session test establishes reachability. Startup duration is not measured; no particular transcript-loading or network cost is assumed.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "repeated-work",
+      "PerformanceResource": "An extra Claude SDK subprocess startup and initialization",
+      "PerformanceScaling": "Two awaited SDK startups rather than one for each point-restore followed by a send when the session is unloaded. The first replacement is discarded without handling that prompt; initialization cost depends on the session's configured environment.",
+      "PerformanceOutcome": "An unnecessary SDK initialization delays the first post-restore response and temporarily overlaps subprocess lifetimes.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "For an unloaded session, the next send performed one _resumeSession/materialize/startup. Truncation was not implemented and added no preceding startup.",
+      "ChangedBehavior": "Cold truncation first awaits an ordinary unanchored _resumeSession, then stages an anchor that forces the immediately following send to rebuild the just-created subprocess.",
+      "CausalDiffEvidence": "The added _resumeSession call at line 615 starts the cold session before line 616 stages the anchor. The added pending-anchor condition in ClaudeAgentSession.send at line 617 then forces another rebuild even when tool/customization state is unchanged.",
+      "Title": "Apply the restore anchor during the initial cold materialization",
+      "Impact": "Restoring a checkpoint in a historical session after an agent-host restart delays the next message by an avoidable full SDK startup, even with no customization changes.",
+      "Evidence": "The workbench dispatches ChatTruncated immediately before ChatTurnStarted (agentHostSessionHandler.ts:1503-1535); both operations queue on the same session key. _resumeSession awaits session.materialize with isResume:true (claudeAgent.ts:893-894), whose startup occurs at claudeAgentSession.ts:392. truncateToTurn then sets _pendingResumeSessionAt. send checks that field and calls _rebindForSyncedState, reaching a second awaited startup at claudeAgentSession.ts:487 before queueing the user prompt. The cold-truncation test explicitly exercises disposeSession -\u003e truncateSession -\u003e sendMessage. materialize already accepts and clears the pending anchor, so it can apply the anchor on the first startup instead.",
+      "Recommendation": "Thread the resolved turn/anchor into the cold-resume path and stage/prune it before materialize, so the first startup receives resumeSessionAt and send can reuse that pipeline. Preserve the existing one-shot and failure-retry behavior."
+    },
+    {
+      "ID": "PERF-E241B71F77D8",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts",
+      "Side": "RIGHT",
+      "Line": 126,
+      "Severity": "high",
+      "Confidence": 0.97,
+      "ConfidenceRationale": "The global notification fan-out, unsequenced snapshot caller, startup call, and overwritten-handle cleanup gap are explicit in the traced code. Exact process memory, startup duration, and frequency of overlapping requests are unmeasured.",
+      "PerformanceCategory": "subprocess",
+      "MechanismFamily": "eager-work",
+      "PerformanceResource": "Claude SDK subprocesses, their initialization work, and retained process memory",
+      "PerformanceScaling": "One successful recovery startup per stopped materialized session reached by a provider-wide customization notification. R overlapping reads during initialization can start R replacements for the same session; all capture the same old warm handle, allowing up to R-1 replacements to lose their cleanup owner.",
+      "PerformanceOutcome": "Unrequested background process creation, CPU/memory growth, and slower slash completions; overlapping recovery can retain duplicate subprocesses until host exit.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "After abort, customization snapshots could bind the existing warm handle or fall back to the disk projection on failure, but did not call the rematerializer or start replacement subprocesses. Recovery startup was reached by sequenced sends/restarts.",
+      "ChangedBehavior": "_ensureQueryBound now performs full recovery for snapshotResolvedCustomizations, making a passive, unsequenced metadata read capable of spawning a replacement SDK subprocess.",
+      "CausalDiffEvidence": "The added _needsRebind branch at lines 125-126 invokes _rebindQuery('recover') before returning a query. This newly reaches the startup call in ClaudeAgentSession's rematerializer from customization reads outside _sessionSequencer.",
+      "Title": "Keep passive customization reads from restarting stopped subprocesses",
+      "Impact": "After stopping Claude sessions, a customization notification from another session can restart each stopped session without a new prompt. Concurrent metadata/completion requests can additionally leave duplicate SDK processes alive, consuming memory and initialization CPU.",
+      "Evidence": "ClaudeAgent.getSessionCustomizations (1395-1397) delegates without sequencing; ClaudeAgentSession.getSessionCustomizations (921-945) calls snapshotResolvedCustomizations whenever a pipeline exists, including after abort. AgentSideEffects.registerProgressListener (256-260) republishes customizations for every session of the provider on any customization notification, so materializing/rebinding another session also recovers stopped sessions. Slash completion requests reach the same getter through AgentHostSkillCompletionProvider._getCandidates. For overlapping reads, _rebindQuery captures oldWarm before awaiting the rematerializer (515-526), leaves _needsRebind set until installation, and disposes only that captured oldWarm before overwriting _warm (553-560). Two successful recoveries can therefore both dispose the original and overwrite one replacement without disposing it. Pipeline disposal only disposes the current _warm (236-239).",
+      "Recommendation": "Keep passive snapshots from recovering an unhealthy pipeline: use the existing disk-only projection until an actual send recovers it. If metadata-triggered recovery must remain, share one in-flight recovery across all entry points and ensure every superseded warm/controller pair is disposed."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "repeated-work",
+      "missing-coalescing",
+      "concurrency-burst",
+      "cleanup-lifecycle",
+      "cache-lifecycle",
+      "unbounded-retention",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Restore a checkpoint in an already-materialized Claude session, then send another message",
+        "CriticalPath": "ChatTruncated and ChatTurnStarted enqueue on the same session key. Transcript retrieval, anchor resolution, and database pruning finish before the following send performs its anchored SDK rebuild and queues the prompt.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:606; claudeAgentSdkService.ts:getSessionMessages",
+            "Operation": "Retrieve the SDK transcript, including system messages, before resolving the anchor.",
+            "Cardinality": "One SDK transcript-read request per point-restore, followed by a linear host-side anchor scan; SDK physical filesystem-operation count is external.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Claude truncation was absent, so this workflow added no transcript read before its ordinary send.",
+            "CriticalPathEffect": "Awaited before database pruning and the following send."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:truncateToTurn/_withDatabase; sessionDatabase.ts:deleteTurnsAfter",
+            "Operation": "Acquire a short-lived shared database reference and execute one DELETE with cascading file-edit deletion.",
+            "Cardinality": "One DELETE statement per restore, with affected rows determined by the removed tail; no per-row service calls.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No truncation-related database deletion occurred.",
+            "CriticalPathEffect": "Awaited before staging the anchor."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:send/_rebindForSyncedState and rematerializer startup",
+            "Operation": "Start a resumed SDK process with resumeSessionAt, then dispose the previous warm process.",
+            "Cardinality": "One anchored replacement for this live session, coalesced with tool/customization divergence by the send preflight.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "A healthy session without configuration divergence reused its existing process, but did not implement conversation truncation.",
+            "CriticalPathEffect": "SDK initialization completes before the prompt is queued."
+          }
+        ],
+        "ScalingInput": "One transcript containing H messages and one retained turn boundary. Pruning scales with the discarded database rows; there is one SDK rebuild per restore, not one per message or deleted row.",
+        "EffectiveConcurrency": "Truncation and sends serialize per session, not globally. The old warm process is disposed after its replacement starts, so process lifetimes may temporarily overlap. Passive customization readers do not share the session sequencer.",
+        "CacheBehavior": "The SDK module is cached, but transcript retrieval has no host cache in this path. The database handle shares the pipeline's ref-counted database. The pending anchor is consumed after successful startup; startup failure leaves it staged. Provisional sessions return before any transcript or database operation.",
+        "MechanismConfidence": "High: the sequencing, single transcript fetch, single database statement, and anchored rebuild are explicit. Consumer handoff follows query identity and does not repeatedly restart an unchanged query.",
+        "MagnitudeUncertainty": "Transcript sizes, database tail sizes, and SDK initialization times are unmeasured.",
+        "Verdict": "The single live-session rebuild implements the requested truncation rather than constituting redundant work. Passive notification-triggered recovery is covered by the separate reported finding."
+      },
+      {
+        "Scenario": "Restore a checkpoint in an unloaded historical session after an agent-host restart, then send",
+        "CriticalPath": "Truncation first resolves the anchor, then fully awaits an unanchored cold resume. Only afterward does it stage the anchor. The serialized following send awaits a second startup before submitting the prompt.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:truncateSession/_resumeSession",
+            "Operation": "Read the transcript for the anchor and retrieve SDK session information for the working directory.",
+            "Cardinality": "One getSessionMessages call and one getSessionInfo call per cold point-restore; physical SDK lookup counts are not visible.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "An ordinary cold send performed the session-info lookup but not the added truncation transcript read.",
+            "CriticalPathEffect": "Both are awaited before the first SDK startup."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSessionMetadataStore.ts:read; sessionDataService.ts:tryOpenDatabase",
+            "Operation": "Check for the overlay database before acquiring a ref-counted handle.",
+            "Cardinality": "One existence check for the cold-resume overlay read.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same check occurred during the single cold resume in sendMessage; this PR moves it into the preceding truncation operation.",
+            "CriticalPathEffect": "Awaited during cold resume."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSessionMetadataStore.ts:read; claudeAgentSession.ts:truncateToTurn",
+            "Operation": "Read the overlay fields and prune turns after the selected boundary.",
+            "Cardinality": "Five parallel metadata reads when the overlay database exists, plus one turn-tail DELETE.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Cold send already read the five overlay fields; the tail DELETE is new.",
+            "CriticalPathEffect": "Overlay reads precede materialization; pruning precedes the following send."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotGitProject.ts:resolveGitProject; agentHostGitService.ts:_runGit",
+            "Operation": "Resolve the session's project using git rev-parse and git worktree list, with a repository-root fallback.",
+            "Cardinality": "One git command outside a worktree; normally two in a worktree, or three if the root fallback is needed. No per-message git calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same project-resolution commands ran during the ordinary cold send; their placement moves earlier.",
+            "CriticalPathEffect": "Awaited during the initial cold resume."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:615; claudeAgentSession.ts:materialize and rematerializer startup",
+            "Operation": "Initialize an unanchored resumed SDK process, then initialize another process carrying the restore anchor.",
+            "Cardinality": "Two awaited startups for one post-restore prompt; the first process handles no new prompt.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same unloaded-session send performed one SDK startup.",
+            "CriticalPathEffect": "Both initializations delay submission of the user's message."
+          }
+        ],
+        "ScalingInput": "One unloaded session per restore. There are two awaited SDK startups for that session, independent of the number of retained turns.",
+        "EffectiveConcurrency": "The two startups are sequential on the same session sequencer. Replacement starts before fire-and-forget disposal of the first warm process; they are not coalesced.",
+        "CacheBehavior": "SDK module loading can be warm and filesystem pages may be cached, but neither avoids the second process startup. The database is shared after the first materialization. Initial materialize already supports applying and consuming a pending anchor.",
+        "MechanismConfidence": "Very high: the initial _resumeSession, later anchor staging, pending-anchor send condition, and both startup calls are directly traced; the added cold-session test exercises this path.",
+        "MagnitudeUncertainty": "The avoidable startup's duration and prevalence of cold restores are unmeasured. No duplicated model request or exact transcript-loading count is assumed.",
+        "Verdict": "Reported a medium-severity repeated-startup regression. Applying the anchor during the initial materialization avoids the throwaway process without changing restore semantics."
+      },
+      {
+        "Scenario": "Start Over on a warm or unloaded session, then optionally send",
+        "CriticalPath": "Read the overlay and determine the working directory; on the warm path await query teardown, remove the session entry, delete the SDK transcript, recreate a provisional session, and prune all turn rows. SDK startup remains deferred until the next send.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_removeAllTurns; claudeSessionMetadataStore.ts:read",
+            "Operation": "Look up SDK session information only when unloaded, and check/read the existing overlay database.",
+            "Cardinality": "Zero SDK session-info lookups when warm, one when cold; one overlay existence check in either case.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No reset operation existed; an unloaded subsequent send performed its own session-info and overlay lookup.",
+            "CriticalPathEffect": "Awaited before reset teardown/deletion."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSessionMetadataStore.ts:read; claudeAgentSession.ts:pruneAllTurns; sessionDatabase.ts:deleteAllTurns",
+            "Operation": "Read saved overlay fields and remove all turn rows with cascading file-edit deletion.",
+            "Cardinality": "Five parallel metadata reads if the overlay exists, then one DELETE FROM turns. References are disposed in finally blocks.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No reset-specific database deletion occurred.",
+            "CriticalPathEffect": "Both the overlay read and final pruning are awaited before reset completes."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:shutdownAndWait",
+            "Operation": "Abort and dispose the warm SDK, then await the retained query's return before deleting the transcript.",
+            "Cardinality": "One live process teardown on the warm path; no process is started or stopped by cold reset.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The unsupported reset did not tear down the existing process.",
+            "CriticalPathEffect": "Intentionally awaited to prevent a dying writer from recreating the transcript."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSdkService.ts:deleteSession",
+            "Operation": "Delegate transcript deletion to the SDK.",
+            "Cardinality": "One SDK deleteSession invocation per reset, not one per transcript message; SDK internal lookup/deletion details are external.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No transcript deletion occurred.",
+            "CriticalPathEffect": "Awaited after warm-process teardown and before recreation."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:createSession; copilotGitProject.ts:resolveGitProject; agentHostGitService.ts:_runGit",
+            "Operation": "Resolve project information while recreating the provisional session.",
+            "Cardinality": "One git command outside a worktree; normally two inside a worktree, with one optional fallback.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "A warm send reused project state; a cold send already resolved the project during resume.",
+            "CriticalPathEffect": "Awaited before provisional recreation returns."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_materializeProvisional; claudeAgentSession.ts:materialize",
+            "Operation": "Start a fresh SDK session under the same id only when the user sends again.",
+            "Cardinality": "One fresh startup on the next send; zero if the user resets and leaves.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Warm send reused its process; cold send started one resumed process.",
+            "CriticalPathEffect": "Off the reset path, but on the next prompt's critical path."
+          }
+        ],
+        "ScalingInput": "One session and one transcript deletion per reset. Database deletion scales with stored turn/file-edit rows, but uses one statement rather than per-turn boundary calls.",
+        "EffectiveConcurrency": "Reset and the following send serialize per session. Warm teardown is awaited before transcript deletion. There is no global reset limiter, but this operation does not enumerate other sessions.",
+        "CacheBehavior": "Warm sessions supply the working directory without getSessionInfo. Overlay reads use a ref-counted database when present. Cold reset avoids materializing a process solely to delete it. The recreated session stays provisional until a prompt arrives.",
+        "MechanismConfidence": "High: the warm/cold branches, teardown ordering, single deletion, provisional recreation, and database-reference cleanup are explicit.",
+        "MagnitudeUncertainty": "SDK exit and delete durations, physical SDK filesystem lookups, and database deletion sizes are unmeasured; external SDK cleanup internals were not available for independent inspection.",
+        "Verdict": "No additional finding. These bounded operations implement reset and the teardown wait protects ordering; cold reset correctly avoids an unnecessary SDK startup."
+      },
+      {
+        "Scenario": "Read customizations or slash completions after stopping a session, including provider-wide notifications from another session",
+        "CriticalPath": "Completion requests await customization discovery and the SDK snapshot before returning suggestions. Provider-wide publication is background work, but now also initiates full SDK recovery for stopped materialized sessions.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts:provideChatInputCompletions",
+            "Operation": "Request host-side completions through the connection.",
+            "Cardinality": "One request per completion invocation; cancellation is checked only after the IPC result and is not forwarded across this connection.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same IPC request occurred, but the SDK snapshot did not invoke recovery startup.",
+            "CriticalPathEffect": "Completion suggestions await the response."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:getSessionCustomizations",
+            "Operation": "Run the existing customization, rules, MCP, hooks, and native-plugin scanners.",
+            "Cardinality": "Five scanner invocations in parallel per customization read. Physical file operations depend on configured user/workspace trees; no per-file SDK startup is involved.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same disk scans occurred.",
+            "CriticalPathEffect": "Awaited before the SDK snapshot for that read."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:125-126 and _rebindQuery; claudeAgentSession.ts rematerializer",
+            "Operation": "Recover stopped SDK subprocesses while servicing passive metadata reads.",
+            "Cardinality": "One recovery per stopped session after a successful non-overlapping read; R overlapping reads can issue R startups for one session. Concurrent installers can leave R-1 overwritten replacements without cleanup ownership.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These reads bound an existing warm handle or used the disk fallback; they did not invoke rematerialization/startup.",
+            "CriticalPathEffect": "Blocks completions; provider-wide publication also creates background CPU/memory load."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:snapshotResolvedCustomizations",
+            "Operation": "Call supportedCommands, supportedAgents, and mcpServerStatus on the bound SDK query.",
+            "Cardinality": "Three SDK API calls per snapshot; physical IPC counts and SDK-internal metadata caches are not established by the available source.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same snapshot methods were called without first recovering a subprocess.",
+            "CriticalPathEffect": "Awaited before publishing customizations or returning completions."
+          }
+        ],
+        "ScalingInput": "S stopped materialized sessions reached by one provider-wide notification; R overlapping readers for a particular session before its recovery finishes. Grouping is by session, not customization item.",
+        "EffectiveConcurrency": "getSessionCustomizations and snapshotResolvedCustomizations bypass _sessionSequencer. Provider publication starts each session read without awaiting the others. _rebindQuery has no shared in-flight promise; overlapping callers can capture the same oldWarm and independently install replacements.",
+        "CacheBehavior": "Healthy pipelines reuse their query and do not start a process on each read. Stopped pipelines have _needsRebind set; the new recovery branch has no in-flight joining. SDK module caching does not coalesce subprocess startup. The existing disk-only projection handles unavailable SDK snapshots without requiring a replacement process.",
+        "MechanismConfidence": "Very high for the newly reachable startup, provider-wide per-session fan-out, absent in-flight joining, and overwritten warm-handle ownership. This does not depend on assuming that each SDK metadata API performs IPC.",
+        "MagnitudeUncertainty": "The number of stopped sessions, overlap frequency, startup duration, process memory, and SDK-internal metadata caching vary and were not measured.",
+        "Verdict": "Reported one recovery-on-passive-read finding covering unwanted process resurrection and its overlapping-reader cleanup amplification, rather than duplicate findings at the same added branch."
+      },
+      {
+        "Scenario": "Ordinary healthy turns, cancellation, crash recovery, and consumer-loop handoff",
+        "CriticalPath": "Healthy sends reuse the bound query and await the SDK result. After cancellation/crash, an actual send already recovered the query before this PR. The new consumer-loop wrapper hands off when the query identity changes.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeProxyService.ts ClaudeTransport; claudeSdkOptions.ts:buildOptions",
+            "Operation": "The SDK sends actual model requests through the loopback proxy/Copilot API or directly to Anthropic in native mode.",
+            "Cardinality": "Model-request count is driven by actual prompts and the SDK/tool loop. The changed code does not submit an extra model prompt merely by starting a warm process.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same proxy/native transport and model-request path existed.",
+            "CriticalPathEffect": "The turn result awaits model execution as before."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:send/_rebindQuery; claudeAgentSession.ts rematerializer",
+            "Operation": "Reuse a healthy SDK process or recover it before an actual post-abort/crash send.",
+            "Cardinality": "Zero startups for an unchanged healthy send; one recovery startup for a serialized unhealthy send, excluding the separately reported cold-restore and passive-reader paths.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Actual sends already invoked recovery when _needsRebind was set.",
+            "CriticalPathEffect": "Recovery initialization precedes prompt queueing, as before."
+          }
+        ],
+        "ScalingInput": "Turns and SDK stream messages within a session; one consumer pass per bound query lifetime, not one subprocess per streamed message.",
+        "EffectiveConcurrency": "Actual sends serialize per session. The consumer drains messages sequentially and awaits router handling. Snapshot entry points are the newly unsequenced recovery route covered above.",
+        "CacheBehavior": "Current/applied model, effort, and permission-mode values suppress redundant steering. Unhealthy-query guards buffer changes for recovery. Retaining _query adds no growing collection; _warm already represented the same subprocess. A consumer pass re-arms only for a different query identity.",
+        "MechanismConfidence": "High: config guards, per-session send sequencing, query-identity handoff, and existing recovery placement are directly visible.",
+        "MagnitudeUncertainty": "SDK-internal control-message caching and model/tool-loop durations are external. No performance measurements were made.",
+        "Verdict": "No additional performance regression or qualifying historical performance-fix signal. The consumer handoff repairs result delivery; no independent performance mechanism beyond the reported paths was established."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 13 changed files and paginated diffs. Submitted two findings: passive customization reads restart stopped SDK processes and can strand overlapping replacements; cold checkpoint restore performs an avoidable second SDK startup. No qualifying regression-fix provenance report."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-24T01:58:44.897471632Z",
+    "CompletedAt": "2026-12-24T02:04:39.588325071Z",
+    "WallClockMilliseconds": 354690,
+    "ModelCalls": 14,
+    "InputTokens": 1039842,
+    "OutputTokens": 15920,
+    "TotalTokens": 1055762,
+    "ReasoningTokens": 7528,
+    "CacheReadTokens": 919579,
+    "CacheWriteTokens": 120221,
+    "APIDurationMilliseconds": 340774,
+    "ToolCalls": 73,
+    "NanoAIUnits": 55179440000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 919579,
+      "cache_write": 120221,
+      "input": 42,
+      "output": 15920
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
