@@ -1,0 +1,220 @@
+{
+  "PullRequest": {
+    "Number": 354800,
+    "Title": "agentHost: avoid a hidden policy session for signed-out inventory reads",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nRelated to [#354351](https://github.com/microsoft/vscode/issues/354351) · [Verification steps and measurements](https://github.com/microsoft/vscode/issues/354351#issuecomment-8050258495)\n\nWith Chat visible at startup, the workbench checks for installed skills and MCP servers. Even when signed out, that read created a hidden Copilot policy session. The runtime then refused the inventory requests because it had no authenticated policy context.\n\nThis change rejects the read before starting a client or allocating that session when no GitHub token or Microsoft account context is present. The caller still sees an unavailable inventory, not an empty list that would replace cached results. Microsoft accounts continue to authenticate in the runtime. Catalog search, installation, recovery and session discovery are unchanged.\n\n### Memory impact\n\nMedian Copilot runtime PSS after 90 seconds idle across three paired, signed-out launches on Ubuntu 26.04.1 with Chat visible:\n\n| Runtime memory | Before | After |\n| --- | ---: | ---: |\n| Total PSS | 131.6 MiB | 111.5 MiB |\n| File-backed PSS | 113.6 MiB | 96.2 MiB |\n| Anonymous PSS | 18.0 MiB | 15.3 MiB |\n\nThe hidden session was created in 3/3 control launches and 0/3 patched launches. Most of the difference was reclaimable file-backed memory. The workbench still requests inventory, and session discovery still starts the runtime.\n\nI used matched private copies of Insiders 1.152.0 (`c8a9e84f`), omitting the packaged Node compile cache in both and replacing only the compiled inventory method in the patched copy. A separate Code OSS comparison at `50f2ece3836` showed runtime PSS of 68.6 → 55.0 MiB at 60 seconds. These are within-build comparisons; absolute PSS depends on page sharing.\n\n### Validation\n\n- The new regression test failed before the change and passes after it. Existing tests cover authenticated inventory and preservation of plugin inventory when receipt lookup fails.\n- After updating to `318fc67206a`, client build, type-check and hygiene passed. Six isolated Electron test suites: **1,671 passed, 1 pending**.\n- On the earlier baseline, running the suites together produced the same Microsoft Auto-tier failure on unmodified main and the patch. That test passed alone. Live sign-in and first-turn latency were not tested.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354800",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "318fc67206a84e1fa2851e8ae97cb1fbc40890c9",
+    "HeadRef": "perf/linux-runtime-startup-354351",
+    "HeadSHA": "76d1bd3174db549df74e7e43a949a75fc3586798",
+    "CreatedAt": "2026-12-25T00:04:05Z",
+    "UpdatedAt": "2026-12-25T00:40:08Z",
+    "MergedAt": null,
+    "Labels": [
+      "perf",
+      "perf-startup",
+      "chat-customizations",
+      "agent-host"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 4676,
+      "BasePath": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts",
+      "BaseLine": 4675,
+      "IntroducingPath": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts",
+      "IntroducingCommit": "e423dafa6462919e142b4e3777ce668da87de815",
+      "MechanismFamily": "eager-work",
+      "PerformanceCategory": "memory",
+      "Mechanism": "A passive signed-out inventory request eagerly acquired the shared spawned runtime when cold, performed MCP discovery and created a hidden SDK policy session despite having no credential to verify it. The session was cached for ten minutes after the last read, and repeated reads refreshed that lifetime. Startup inventory therefore incurred avoidable runtime/session allocation and retained memory; concurrent receipt reads shared one runtime/session creation rather than creating one session per installation.",
+      "Symptom": "Statically established avoidable runtime/session allocation and ten-minute hidden-session retention during signed-out inventory loading, with startup and inventory waiting for runtime/session creation. No independent memory or timing measurements were performed.",
+      "FixedBehavior": "Reject signed-out passive installation inventory before acquiring the shared runtime or creating/renewing a hidden policy session. GitHub-authenticated and Microsoft-account reads retain the existing path. Other callers such as plugin inventory or session discovery may still independently start the shared runtime; the fix specifically removes unnecessary policy-session work from signed-out receipt reads.",
+      "Evidence": "The deleted listCustomizationInstallations implementation unconditionally called _customizationInstallations.list() (base line 4675, blamed to e423dafa6462919e142b4e3777ce668da87de815). CopilotCustomizationInstallations.list() lines 452-459 awaits getClient() and getOrCreatePolicySessionId() before issuing inventory RPCs. CopilotAgent wires these to _ensureClient() and createCustomizationPolicySession() at lines 1908-1917. _ensureClientOnce() uses spawned stdio and client.start() at lines 6299-6327; createCustomizationPolicySession() performs MCP discovery and client.createSession() at copilotSessionLauncher.ts:1269-1279 even with no GitHub token. The hidden session is retained and its ten-minute idle timer renewed by getOrCreatePolicySessionId()/touchPolicySession() at copilotCustomizationInstallations.ts:1590-1637. CustomizationInventoryLoader loads on creation and change events, and the agent-host harness shares that loader for catalog and MCP inventory. The added guard at line 4676 bypasses all of this for legacy account context without a GitHub token; the added test asserts inventory rejection and zero client.start calls.",
+      "Confidence": 0.98
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "missing-coalescing",
+      "boundary-fanout",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Chat-visible startup or another passive installation-inventory read while signed out of GitHub and without Microsoft account context.",
+        "CriticalPath": "The harness creates a CustomizationInventoryLoader, which requests provider inventory. If enabled, plugin inventory completes first, then receipt inventory crosses the agent-host protocol boundary. Previously receipt loading awaited runtime acquisition, MCP discovery, and hidden-session creation before inventory RPCs; now it rejects at the local credential/context guard. The workbench handles receipt unavailability and returns cached receipts plus plugins. Inventory completion, not general workbench interactivity, is the direct critical path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/electron-browser/localAgentHostService.ts:_getPluginManagementClient/listCustomizationInstallations; browser/agentHostProtocolClient.ts:_listCatalogInstallations",
+            "Operation": "Ensure the agent host is connected and send the catalog inventory request over the existing protocol.",
+            "Cardinality": "One receipt request per effective loader refresh; agent-host startup is shared rather than per installation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same agent-host connection/request existed; the diff changes the response to a prompt local authentication error.",
+            "CriticalPathEffect": "Connection and response must complete before receipt handling finishes."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClientOnce, RuntimeConnection.forSpawnedStdio/client.start",
+            "Operation": "Start the shared Copilot runtime if cold.",
+            "Cardinality": "Previously at most one shared startup acquisition for concurrent receipt reads, with bounded config-change retry; now zero startups attributable to signed-out receipt reads. Plugin inventory/session discovery can still start it independently.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "An unconditionally delegated receipt read could acquire/start the runtime even without a usable account.",
+            "CriticalPathEffect": "Removed from the signed-out receipt path; remains on unchanged independent startup consumers."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClientOnce startup asset resolution at 6210-6221",
+            "Operation": "Resolve/validate runtime assets and ripgrep paths during cold runtime startup.",
+            "Cardinality": "Fixed set of startup asset operations per actual shared runtime start, not per installed customization; zero attributable to the guarded receipt read.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Receipt reads could reach asset resolution by starting the client.",
+            "CriticalPathEffect": "Previously part of cold receipt acquisition; independent runtime consumers remain unchanged."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts:createCustomizationPolicySession; customizations/copilotCustomizationInstallations.ts:list/getOrCreatePolicySessionId",
+            "Operation": "Discover MCP configuration, create a hidden SDK policy session, then list skill receipts, MCP receipts and optional MCP configuration.",
+            "Cardinality": "Previously one discover/create sequence per shared cold policy session, followed by two receipt-list RPCs and an optional config-list RPC per read. Recovery, when requested by results, is bounded to once per kind. Now zero of these calls from signed-out receipt reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "No credential check preceded the hidden-session allocation and inventory RPCs.",
+            "CriticalPathEffect": "Previously all were awaited before receipt inventory resolved or failed; now bypassed."
+          }
+        ],
+        "ScalingInput": "One inventory request per loader creation/change refresh; catalog and MCP operations share a loader per harness/session. Work scales with the number of active harness/session loaders and refreshes, not one session per installed skill or MCP server.",
+        "EffectiveConcurrency": "CustomizationInventoryLoader uses a Throttler to serialize/coalesce overlapping refreshes. Shared runtime startup joins _ensureClientHealing/_clientStarting, and hidden-session creation joins policySessionCreation. Before the diff concurrent callers therefore shared one runtime/session creation, although each executed its own fixed-size inventory RPC batch. After the guard signed-out receipt reads issue no runtime RPCs.",
+        "CacheBehavior": "Cold signed-out receipt reads no longer create the runtime or hidden session; warm reads neither reuse nor renew the hidden session. Previously successful session creation cached a hidden session with a ten-minute idle timeout even when inventory subsequently failed. The workbench receipt cache is bounded to 50 backend sessions and remains untouched on errors. Other plugin/discovery consumers can still independently start the shared runtime.",
+        "MechanismConfidence": "High: the changed guard, constructor wiring, spawned-runtime acquisition, SDK session creation, shared creation promises, idle timer and workbench error path were traced. The added test explicitly asserts zero runtime starts for an isolated signed-out read.",
+        "MagnitudeUncertainty": "Actual milliseconds and retained bytes were not measured. Plugin inventory or session discovery may already have warmed the runtime, so the improvement can be limited to avoiding the hidden session rather than avoiding the process itself.",
+        "Verdict": "No introduced regression. This removes concrete eager runtime/session work and hidden-session retention; the fix was recorded with base-line blame provenance."
+      },
+      {
+        "Scenario": "Authenticated GitHub or Microsoft-account inventory loading, including an existing live chat and cold versus warm hidden policy sessions.",
+        "CriticalPath": "The new token/context check is a constant-time in-memory read. Accepted requests still await shared runtime acquisition, hidden-session acquisition, and parallel inventory/configuration RPCs; required recovery is awaited once per affected kind. Receipt mapping follows. Registry-name enrichment is explicitly off the inventory critical path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClientOnce",
+            "Operation": "Acquire/start the shared spawned runtime on a cold authenticated read.",
+            "Cardinality": "One coalesced startup sequence for simultaneous callers; zero spawn on a warm client, aside from unchanged bounded recovery/configuration restart behavior.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical runtime startup behavior.",
+            "CriticalPathEffect": "Still awaited only when client acquisition requires startup."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts:createCustomizationPolicySession; customizations/copilotCustomizationInstallations.ts:list",
+            "Operation": "Create/discover the hidden session when absent, apply GitHub credentials when present, and fetch/recover inventory.",
+            "Cardinality": "One shared cold policy-session creation and one credential-set RPC when a token is present; zero creation on warm reuse. Each effective read still issues two list RPCs and optional config-list, with at most two recovery calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same policy-session binding, credential verification, RPC batch cardinality and scheduling.",
+            "CriticalPathEffect": "All required session/list/recovery operations remain awaited before successful inventory completion."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationMarketplaceInstallProvider.ts:resolveRegistryNames; src/vs/platform/mcp/common/mcpGalleryService.ts:resolveMcpServersFromGallery/getMcpServerByName/getMcpServer",
+            "Operation": "Resolve display names for eligible configured MCP servers against the registry.",
+            "Cardinality": "One resolve-service call for the distinct uncached eligible names, internally one initial HTTP request per name; at most two name-based endpoint attempts without an ID, each optionally followed by a same-origin trailing-slash redirect probe. Found/not-found names are not retried; failures wait five minutes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical eligibility filtering, deduplication, negative/in-flight caching, network fan-out and refresh behavior.",
+            "CriticalPathEffect": "Not awaited by getInstallations; results can fire an existing change event and cause a coalesced inventory refresh."
+          }
+        ],
+        "ScalingInput": "Each effective refresh fetches complete skill/MCP/config inventory in a fixed-size RPC batch and maps the returned collections. Multiple visible chat sessions do not each create a separate policy session in a single CopilotAgent. Registry enrichment depends only on distinct configured MCP names without catalog metadata matching the registry-name pattern.",
+        "EffectiveConcurrency": "The loader throttles refreshes; shared runtime and hidden-policy-session creation are coalesced. Inventory executes two receipt requests plus optional configuration concurrently, then up to two recovery requests concurrently. Registry names are deduplicated and claimed before lookup; distinct names resolve concurrently via Promise.all, with fallback endpoints serialized within each name.",
+        "CacheBehavior": "An existing shared runtime and same-client policy session are reused; policy-session reuse renews the existing ten-minute idle timeout. Microsoft contexts bypass the signed-out rejection and retain runtime/account-service authentication semantics. Registry found/not-found entries suppress repeat lookup, and failures/in-flight names have a five-minute retry suppression. None of these cache keys, lifetimes or invalidations changed.",
+        "MechanismConfidence": "High: both guard inputs are local fields/observable state, the Microsoft helper only compares context.kind, and accepted calls delegate to the unchanged inventory implementation. Relevant RPC batching, coalescing and enrichment code was inspected.",
+        "MagnitudeUncertainty": "Authenticated inventory size, network latency and SDK internals vary, but the diff does not increase any established boundary count, collection size or concurrency.",
+        "Verdict": "No reportable regression: authenticated expensive work, grouping, caches and scheduling are unchanged; the async wrapper adds no meaningful scaling mechanism."
+      },
+      {
+        "Scenario": "Refresh inventory after sign-out or a receipt failure while preserving existing plugin and receipt snapshots.",
+        "CriticalPath": "A change event refreshes the throttled loader. Existing plugin inventory is fetched first where supported. The now-rejected signed-out receipt request is caught by the provider, logged once per effective read, and returns previously cached receipts plus plugin inventory. There is no rejection-driven retry loop. Subsequent refreshes require existing management/capability events or explicit refresh calls.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationMarketplaceInstallProvider.ts:getInstallations/listPluginInstallations; src/vs/platform/agentHost/node/copilot/copilotAgent.ts:listPluginInstallations",
+            "Operation": "Fetch existing global plugin inventory and, when a live chat and installed plugins exist, its effective plugin inventory; send the receipt request.",
+            "Cardinality": "One global plugin-list RPC per supported refresh, optionally one effective live-chat plugin-list RPC, then one host receipt request. Signed-out receipt handling now issues no downstream SDK inventory calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same plugin calls preceded receipt loading; receipt failure previously occurred only after runtime/policy-session work.",
+            "CriticalPathEffect": "Plugin inventory remains awaited before receipt handling; the receipt part becomes cheaper."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:listPluginInstallations/readCopilotRepositoryPluginEnablement",
+            "Operation": "Read repository plugin enablement when the selected live chat has a local working directory.",
+            "Cardinality": "One helper invocation per plugin inventory refresh for that working directory, not per installed plugin; none without a qualifying live chat.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical conditional repository read.",
+            "CriticalPathEffect": "Still awaited before mapping plugin inventory."
+          },
+          {
+            "Kind": "other",
+            "Location": "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationMarketplaceInstallProvider.ts:getInstallations catch block",
+            "Operation": "Log receipt unavailability and merge retained receipt/plugin arrays.",
+            "Cardinality": "One existing log call and one array merge per failed effective refresh; merge size is cached receipt count plus plugin count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The existing failed SDK inventory path used this same log/cache/merge behavior.",
+            "CriticalPathEffect": "Runs before returning the fallback inventory; no new retries or fan-out."
+          }
+        ],
+        "ScalingInput": "Refresh frequency and active harness count determine request count. Plugin/result transformation scales with returned records. Cached receipt snapshots are bounded to 50 backend-session entries, the same as before.",
+        "EffectiveConcurrency": "One active loader request with coalesced overlapping refreshes. The diff creates no new queue, retry scheduler, event emission or per-record boundary call. Shared runtime acquisition used by plugin requests remains coalesced.",
+        "CacheBehavior": "Receipt failures do not overwrite cached receipts with an empty successful result. The new guard does not allocate a second cache or change eviction. Already-existing policy-session cleanup remains owned by authentication/runtime lifecycle and its idle timer; rejecting a receipt read does not lose a resource handle.",
+        "MechanismConfidence": "High: the provider catch path, bounded cache, loader's event subscriptions/Throttler, plugin-list RPCs and conditional repository read were inspected; the new check neither emits change events nor changes lifecycle ownership.",
+        "MagnitudeUncertainty": "No measured log duration or plugin inventory size. Error wording changes, but a new hot/scaling error-processing mechanism is not evidenced because the signed-out runtime inventory was already unavailable.",
+        "Verdict": "No introduced performance regression. Existing fallback, logging, bounded retention and refresh scheduling are preserved while downstream signed-out receipt work is removed."
+      }
+    ],
+    "Summary": "Completed the distinct performance-review pass over both changed files and their complete diff pages against base 318fc67206a84e1fa2851e8ae97cb1fbc40890c9. No high-confidence diff-introduced performance findings. Recorded one concrete signed-out eager-runtime/hidden-policy-session regression fix using base-line blame. Catalog search, prepare/apply, explicit recovery and session discovery remain on unchanged sibling paths, so the guard does not move their work onto a new critical path. Static read-only analysis; SDK-internal resource quantities were not independently measured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-25T01:12:22.645758281Z",
+    "CompletedAt": "2026-12-25T01:20:18.263089888Z",
+    "WallClockMilliseconds": 475617,
+    "ModelCalls": 18,
+    "InputTokens": 897360,
+    "OutputTokens": 7297,
+    "TotalTokens": 904657,
+    "ReasoningTokens": 1226,
+    "CacheReadTokens": 825306,
+    "CacheWriteTokens": 72000,
+    "APIDurationMilliseconds": 150537,
+    "ToolCalls": 58,
+    "NanoAIUnits": 33560860000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 825306,
+      "cache_write": 72000,
+      "input": 54,
+      "output": 7297
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

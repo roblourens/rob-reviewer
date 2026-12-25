@@ -1,0 +1,474 @@
+{
+  "PullRequest": {
+    "Number": 329633,
+    "Title": "agentHost: make the orchestrator own session enumeration and chat lifecycle",
+    "Body": "## Summary\n\nThis completes the Agent Host multi-chat ownership refactor:\n\n- Agent Host owns session identity, durable registry, enumeration, chat catalog, lifecycle ordering, restore, deletion, and configuration fan-out.\n- Providers keep exact chat-to-SDK bindings and reverse SDK-id routing. They do not infer AH chat membership or cascade lifecycle through shared SDK resources.\n- Fresh session provisioning uses the chat-surface seam (`createSessionChat`); additional chats use exact `createChat` / `fork` operations with transient host-owned context.\n- `AgentSessionRegistry` drives top-level enumeration and one-time legacy backfill, removing the host's dependency on I3/default-chat SDK-id reuse.\n- Claude, Copilot, and Codex preserve main-era side-chat, multi-root, client-type, model-refresh, edit-attribution, OTLP, and custom-agent behavior.\n- Codex now advertises multiple chats and fork support. Exact peer routing and provider-qualified model forwarding are fixed.\n\n## Codex multi-chat\n\nThis PR enables multiple chats and chat forks for Codex in Agent Host. Live validation covered independent peer routing and transcript isolation, exact-chat sends, restart restoration, close/reopen, deletion isolation, and forking.\n\nKnown report-only model behavior: Codex can emit duplicate `create_chat` tool calls, and `create_session` can select the wrong workspace. These do not change Agent Host chat routing or lifecycle ownership and are intentionally outside this PR.\n\n## Codex E2E coverage\n\nCodex host-only capability assertions and provider-independent conformance catalog/lifecycle scenarios are enabled and replay green.\n\nModel-backed Codex peer/fork parity remains replay-gated with `supportsMultipleChatsE2E: false` / `supportsChatForkE2E: false`. Focused live recording was attempted without accepting or hand-editing captures, but the current Codex live recording path fails before a usable model response (including the pre-existing simple-turn recording path). The focused reproduction and expected/observed behavior are recorded in `e2e/KNOWN_ISSUES.md`. Recording mode still enables these tests automatically once that environment defect is fixed.\n\n## Validation and confidence\n\nValidation was layered so protocol ownership, provider routing, persistence, and real UI behavior were checked independently.\n\n### Automated checks\n\n- `npm run typecheck-client` — passed after the final changes and after merging current `main`.\n- `npm run valid-layers-check` — passed.\n- Hygiene and `git diff --check` — passed.\n- Full AgentService suite after the final merge: 209 passing, 17 pre-existing pending.\n- Claude subagent resolver: 16 passing, including unique result correlation and ambiguous-match rejection.\n- Persisted subagent resource normalization: 4 passing.\n- Focused Copilot and Claude provider tests cover canonical child-chat addressing.\n- Provider replay suites exercised Copilot, Claude, and Codex host behavior; Codex model-backed peer/fork cases remain recording-environment gated as described below.\n\n### Authenticated live validation\n\nThe branch was run in Code OSS against real authenticated Copilot, Claude, and Codex providers. The following scenarios were exercised manually, one at a time, with exact AHP channels/provider/model routing checked in Agent Host logs rather than relying only on visible response text:\n\n- Default-chat and peer-chat isolation for all three providers.\n- Sends to exact chats, independent transcripts, close/reopen, and deletion isolation.\n- Restart restoration followed by post-restore sends.\n- Copilot and Codex forks; Copilot exact-turn fork routing was explicitly verified.\n- Copilot and Claude `/btw` side chats.\n- Session-management tools: current/list/context, create chat/session, and send message.\n- Parallel subagent spawning and child viewing for Copilot and Claude.\n- A final restart restored all four Copilot and all four Claude child chats; each Claude child was opened successfully. The final log run emitted canonical `session/chatAdded` actions with no relevant resource, enrichment, unknown-chat, or restore errors.\n\n### Regression comparison\n\nResidual startup unknown-session actions and Codex model-readiness races were reproduced on current `main`, classifying them as pre-existing rather than introduced by this refactor.\n\n### Known limitations / report-only findings\n\n- Codex model-backed peer/fork replay E2Es remain gated because the live recording path fails before producing a usable model response; host/conformance coverage and authenticated live validation are present.\n- Codex sometimes emitted duplicate `create_chat` calls and selected the wrong repository for `create_session`.\n- Claude emitted duplicate and Codex emitted triple `send_message` calls; delivery to the child was deduplicated.\n- Subagent persistence is upgrade-compatible but not downgrade-compatible: an older Agent Host cannot resolve canonical child-chat references written by this version. Parent sessions and normal chats remain available.\n\nThese provider/model behaviors are recorded for follow-up and intentionally not changed by this ownership refactor.\n\n## Claude ownership audit\n\nThe Claude provider preserves the core invariant: each concrete AH chat maps to exactly one Claude SDK conversation. Its chat bindings retain only provider-owned backing data, exact-chat sends/forks/model changes target that binding, and default-chat lifecycle operations do not cascade to sibling chats. `ClaudeAgentSession` / SDK `sessionId` terminology refers to Claude SDK conversations and is not itself an AH ownership leak.\n\nThe audit did identify remaining session-neutrality debt in `claudeAgent.ts`:\n\n- **Subagents:** transcript restoration and tool-result completion can parse canonical/legacy child resources and consult `AgentHostStateManager` to recover the child origin/parent chat. AgentService should eventually pass that origin/parent/tool-call context explicitly; Claude should only resolve the exact parent SDK backing to its child transcript.\n- **Customizations:** some materialize/send/customization paths read session customizations back from Agent Host state. These should eventually arrive through transient create/materialize context or exact-chat updates.\n- **Active clients:** Agent Host supplies the initial exact chat list, but Claude retains a session-keyed active-client handle and adds newly created chats to it, thereby maintaining part of the fan-out membership itself.\n- **Legacy compatibility:** session-level compatibility methods still synthesize the deterministic default-chat URI and `_legacySessionChatBindings` preserves the historical AH-id-equals-SDK-id restore path. This is intentional compatibility debt, not sibling grouping or lifecycle cascading.\n\nThese findings do not invalidate the PR’s tested exact-chat routing or lifecycle behavior, but they are called out explicitly as follow-up extraction work rather than claiming that Claude is already completely session-neutral.\n\n## Copilot ownership audit\n\nCopilot’s chat-addressed surface is clean: `_chatBindings` maps each concrete chat to one SDK conversation, opaque `providerData` and `backingSession` are preserved, normal `listSessions()` is empty, legacy discovery is isolated, and create/send/fork/side-chat/dispose/release operations do not reconstruct or cascade through AH chat membership. Process-wide iterations are tied to the shared Copilot CLI process rather than an AH-session sibling cascade.\n\nResidual coupling is low severity:\n\n- Copilot directly injects `AgentHostStateManager` for narrow customization/session-metadata reads and prompt-cache metadata writes. This does not manipulate the catalog or infer default/peer membership, but it is an extra seam not represented by the desired transient-context boundary.\n- Subagent history recognizes `chatId.startsWith(\"subagent/\")` as a restore fallback instead of relying exclusively on `IAgentChatContext.origin`. AgentService currently mirrors the same convention; longer term, origin should be supplied exhaustively and URI-shape checks centralized or removed.\n- Session-level compatibility adapters still synthesize the deterministic default-chat URI, as explicitly allowed for legacy callers. `_findAnySession` is an exact SDK-id lookup despite its broad name; renaming it would reduce future cascade risk.\n\nNo Copilot catalog ownership, sibling lifecycle cascade, or provider-side default/peer grouping was found.\n\n## Codex ownership audit\n\nCodex also keeps exact chat-to-thread bindings, round-trips opaque `providerData`/`backingSession`, leaves catalog enumeration to Agent Host (`listSessions()` is empty; legacy listing is backfill-only), and disposes/releases only the addressed thread. It does not read Agent Host chat state for routing or construct subagent chat URIs; it emits provider signals and lets AgentService create catalog entries.\n\nOne medium-severity boundary leak remains:\n\n- `codexAgent.ts` calls `isDefaultChatUri(...)` at three runtime gates (materialization, server-tool advertisement, and `onDidMaterializeSession` emission). This decodes AH default-chat membership from URI shape inside the provider, contrary to the session-neutral boundary. The behavior should be driven by explicit transient provisioning intent from the `createSessionChat`/materialization path rather than parsing the chat URI.\n\nAdditional observations:\n\n- Default-chat URI construction in `disposeSession`, `releaseSession`, and eager active-client defaults is confined to documented legacy compatibility paths.\n- Codex injects the broad `AgentHostStateManager` type only for session-title telemetry. It does not currently consume catalog state, but a narrower read-only title signal would better enforce the boundary structurally.\n\nThe medium Codex finding does not change the tested exact-thread routing or lifecycle results, but is recorded as follow-up session-neutrality debt.\n\n## Audit follow-up scope\n\nThe remaining Claude, Copilot, and Codex session-neutrality gaps identified in the ownership audits are intentionally out of scope for this PR. I will address them in a separate follow-up PR so this ownership refactor can be reviewed against its tested routing, lifecycle, persistence, and restoration behavior without mixing in another boundary change.\n\n## Design notes\n\n`MULTI_CHAT_ARCHITECTURE.md` documents the final ownership model, provider-specific I3 compatibility, registry/backfill behavior, multi-root/client-type propagation, and Codex capability status.\n\n## Compatibility caveat\n\nSubagent restoration is forward-compatible but not downgrade-compatible. Current code migrates legacy persisted subagent references to canonical `ahp-chat://subagent/...` chats. If a profile that has persisted those canonical child-chat references is subsequently opened with an older Agent Host, the parent session and normal chats remain available, but that older host cannot resolve the canonical restored subagent chats because it only understands the former synthetic-session representation.",
+    "URL": "https://github.com/microsoft/vscode/pull/329633",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "sandy081",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "802ccf1e430594da0836a36d8095d538361eb9dd",
+    "HeadRef": "agents/agent-host-i3-removal",
+    "HeadSHA": "675bfbd56de910baf8efa75a42248a812a6f7ad7",
+    "CreatedAt": "2026-08-07T16:41:35Z",
+    "UpdatedAt": "2026-09-27T23:27:18Z",
+    "MergedAt": "2026-08-12T10:36:07Z",
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-15FCD1105F18",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/agentService.ts",
+      "Side": "RIGHT",
+      "Line": 1256,
+      "Severity": "high",
+      "Confidence": 0.98,
+      "ConfidenceRationale": "The added registry map invokes exact metadata lookup for every eligible session. Copilot always requests SDK metadata after its stored-metadata read; Codex's cold lookup calls thread/read with includeTurns:true. Shared client startup is coalesced, but these metadata requests are not. Exact timings and prevalence of large histories are unmeasured.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "boundary-fanout",
+      "PerformanceResource": "Copilot CLI metadata IPC requests, Codex app-server requests and serialized transcript bytes, and per-session database reads",
+      "PerformanceScaling": "For N registered, non-provisional Copilot sessions with stored metadata, every listing issues N exact SDK metadata requests instead of one bulk request. Cold Codex listings issue up to one thread/read per registered session, transferring full turns on successful reads; warm resident Codex entries avoid these requests. The host starts all eligible lookups concurrently without a limiter.",
+      "PerformanceOutcome": "Increased session-list loading latency, shared provider-process contention, and cold transcript serialization/GC pressure",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Session listing invoked each provider's bulk listSessions once: one Copilot listSessions request and bounded paginated Codex thread/list requests. Exact metadata/history reads were used for targeted session restoration rather than every catalog row.",
+      "ChangedBehavior": "Registry membership now drives an independent exact metadata lookup for each session before any list result is returned, eliminating provider-wide batching and moving Codex's transcript read onto the listing path.",
+      "CausalDiffEvidence": "The added return await this._registeredSessionMetadata(agent, session) at line 1256 is executed inside the new registry-wide Promise.all, replacing the deleted provider-wide listSessions aggregation. Existing targeted restore-oriented APIs are therefore newly invoked across the whole catalog.",
+      "Title": "Keep session-list metadata reads batched",
+      "Impact": "Opening or refreshing the session list with hundreds of persisted sessions now waits for a burst of exact provider reads. Copilot pays this even on warm refreshes; Codex additionally requests full histories for cold entries instead of lightweight catalog summaries.",
+      "Evidence": "AgentService.listSessions now maps registered sessions with Promise.all (1247–1261), and _registeredSessionMetadata (1042–1045) calls getChatMetadata. CopilotAgent.getChatMetadata (1986–2023) unconditionally calls client.getSessionMetadata for eligible stored sessions, whereas listLegacyChats (1916–1983), formerly listSessions, uses client.listSessions once. CodexAgent.getChatMetadata (4897–4962) uses a live-memory fast path but otherwise calls _readSession; _readSession (4987–4991) requests thread/read with includeTurns:true. Its former listSessions, now listLegacyChats (5007–5049), uses paginated thread/list.",
+      "Recommendation": "Keep the registry authoritative for membership, but obtain metadata in provider-sized batches by reusing the existing bulk listing implementations and intersecting their results with registered identities. Reserve exact getChatMetadata calls for targeted restore or missing entries."
+    },
+    {
+      "ID": "PERF-8A452168518F",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts",
+      "Side": "RIGHT",
+      "Line": 3394,
+      "Severity": "medium",
+      "Confidence": 0.98,
+      "ConfidenceRationale": "The release callback only destroys the SDK entry, while _activeClients remains the owning map for registered ActiveClient/plugin controllers. Its only deletion is destructive scope finalization. State-manager eviction does not emit active-client removal. Discovery explicitly owns listeners and watcher registrations, so retention is established independently of native watcher deduplication.",
+      "PerformanceCategory": "memory",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceResource": "Retained ActiveClient and SessionPluginController objects, customization snapshots, SessionDiscoveredEntry listeners, and filesystem watch registrations",
+      "PerformanceScaling": "One scope controller remains reachable per distinct visited Copilot session after its last live chat is released. Memory and per-file-event listener work therefore grow with navigation history over the host lifetime, rather than the number of resident sessions; shared native watchers may be deduplicated but per-session controllers/listeners are not.",
+      "PerformanceOutcome": "Unbounded retained session customization state and accumulating background discovery/listener work in long-lived hosts",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Copilot releaseSession called _releaseSessionResources, which removed SDK/MCP entries and disposed and deleted the session's ActiveClient, releasing its owned discovery resources.",
+      "ChangedBehavior": "Exact-chat idle release destroys only SDK entries while leaving the shared scope's ActiveClient/plugin controller alive indefinitely unless the session is permanently disposed.",
+      "CausalDiffEvidence": "The newly added idle-release path at line 3394 replaces the old releaseSession/_releaseSessionResources cleanup that disposed and removed _activeClients for the session. The new _destroyLiveSession helper does not perform that scope-level cleanup, and retained chat-scope membership prevents destructive finalization from running on idle release.",
+      "Title": "Release Copilot scope controllers after idle eviction",
+      "Impact": "After navigating away from many persisted Copilot sessions and allowing idle eviction to complete, their SDK sessions are released but customization controllers and discovery registrations remain resident. Editing shared customization files can still trigger work for these evicted sessions.",
+      "Evidence": "AgentService._maybeEvictIdleSession removes cached state and calls _releaseSession (3096–3116); _releaseSession calls releaseChat for each captured chat (2159–2174). Copilot _releaseChat (3383–3395) only invokes _destroyLiveSession(target,true), which destroys the SDK session and disposes _chatEntriesBySdkId (3860–3870). _getOrCreateActiveClient (3779–3788) retains the independently owned controller in _activeClients. Only _finalizeConfigurationScope (2978–2985), reached on destructive disposal, disposes and deletes that controller. ActiveClient registers SessionPluginController (5233–5246), which owns SessionDiscoveredEntry; that entry registers SessionCustomizationDiscovery and a root-config listener (4275–4281). Discovery keeps onDidFilesChange listeners and fileService.watch registrations (sessionCustomizationDiscovery.ts:253–263,1018–1030). AgentHostStateManager.removeSession (1054–1097) removes state without provider active-client cleanup.",
+      "Recommendation": "When the final live chat in a scope has been non-destructively released, dispose and remove its in-memory ActiveClient/plugin discovery controller. Preserve durable chat bindings, catalogs, and scratch/worktree data, and reconstruct the controller on restore."
+    },
+    {
+      "ID": "PERF-B70707034372",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/agentSideEffects.ts",
+      "Side": "RIGHT",
+      "Line": 336,
+      "Severity": "medium",
+      "Confidence": 0.97,
+      "ConfidenceRationale": "The new ChatAdded branch reassigns every existing chat's contributions. Claude's setter always invokes plugin synchronization, and AgentPluginManager serializes rather than coalesces same-URI operations; even successful nonce-cache hits perform exists checks and publish progress. The filesystem-call multiplier is directly established, while exact user-visible duration depends on chat/plugin counts and storage.",
+      "PerformanceCategory": "io",
+      "MechanismFamily": "repeated-work",
+      "PerformanceResource": "Repeated local plugin-directory existence checks, per-URI queued operations, customization projections, and progress notifications",
+      "PerformanceScaling": "With C active clients and K plugin references, adding a chat to a catalog of n distinct chats performs C*n*K sync operations. Across N successive peer/subagent additions this grows as O(C*K*N^2), even with a warm nonce cache. Each plugin URI is serialized; a cold successful copy is generally shared once per revision, not repeated for every chat.",
+      "PerformanceOutcome": "Excessive filesystem I/O and background CPU/notification work, with growing per-plugin queues while agent conversations run",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "Catalog additions did not resubmit every existing chat's unchanged active-client contributions; ordinary client contribution updates and initial chat seeding performed the necessary synchronization.",
+      "ChangedBehavior": "Each chat addition now invokes the full-catalog fan-out, multiplying exact-chat customization assignments by current catalog size. Claude does not deduplicate those assignments, and the shared plugin cache does not coalesce the resulting existence checks.",
+      "CausalDiffEvidence": "The added _fanOutActiveClient call at line 336 makes every catalog addition resubmit contributions to all already-present chats. There was no whole-catalog customization fan-out on SessionChatAdded before this diff; the repeated operations are independent of required initial seeding for the new chat.",
+      "Title": "Seed only the newly added chat on membership changes",
+      "Impact": "Claude sessions that spawn many subagents or accumulate peer chats re-sync unchanged plugins for all existing chats on every addition. Cache hits avoid copying plugin trees but still queue and execute a filesystem existence check and progress publication for each repeated contribution.",
+      "Evidence": "The added SessionChatAdded handler (334–337) invokes _fanOutActiveClient for every active client. _fanOutActiveClient (377–398) iterates the complete deduplicated catalog and assigns handle.customizations for each chat. ClaudeActiveClientHandle's setter (294–297) unconditionally calls _syncCustomizations; ClaudeAgent._syncClientCustomizations (2420–2442) calls the shared plugin manager even for chats without a live runtime. AgentPluginManager.syncCustomizations (79–105) queues every reference by URI with no joining/deduplication, and _syncPlugin (128–132) performs fileService.exists even on a nonce-cache hit. Progress is published for each result before optional runtime adoption.",
+      "Recommendation": "For SessionChatAdded, apply each active client's tools/customizations only to the added chat. Keep full-catalog fan-out for actual client contribution changes, or suppress unchanged per-chat assignments before invoking provider synchronization."
+    }
+  ],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/agentService.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 4316,
+      "BasePath": "src/vs/platform/agentHost/node/agentService.ts",
+      "BaseLine": 3685,
+      "IntroducingPath": "src/vs/platform/agentHost/node/agentService.ts",
+      "IntroducingCommit": "b10844efce8944e714285044e08994903a0124d1",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceCategory": "memory",
+      "Mechanism": "The per-session peer-catalog write map stored next.finally(...) but its cleanup compared the stored promise to next. Those promises are distinct, so settled entries were never deleted and one key/promise remained per session whose catalog was written.",
+      "Symptom": "Static evidence establishes map growth with the number of distinct sessions receiving peer-chat catalog writes throughout a long-lived AgentService. The old identity check cannot succeed, so completed operations remain retained even after no write is in flight; no benchmark or large retained-payload claim is made.",
+      "FixedBehavior": "The code now stores tracked and compares the map entry to tracked on both success and failure, deleting the final settled operation while preserving per-session write ordering and guarding against removing a later write.",
+      "Evidence": "The hunk at base 3682/current 4312 replaces set(key,next.finally(...)) and get(key)===next with a tracked promise whose success/failure handlers call clear, whose identity is compared at 4316, and which is stored at 4324. _persistPeerChat, _updatePersistedPeerChatData, and _removePersistedPeerChat route catalog mutations through _enqueuePeerChatCatalogWrite, so every distinct session written formerly left a settled map entry. Blame of the old stored-wrapper line 3685 resolves to the supplied introducing commit and origin path.",
+      "Confidence": 0.99
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "concurrency-burst",
+      "repeated-work",
+      "missing-coalescing",
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "cache-lifecycle",
+      "eager-work",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Open or refresh the persisted session list",
+        "CriticalPath": "listSessions waits for registry readiness, its registry-wide Promise.all of exact metadata lookups, and persisted overlays before returning any result.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:listSessions; node/agentHostDatabase.ts:listSessions",
+            "Operation": "Read the authoritative host registry and per-provider completion markers.",
+            "Cardinality": "One registry enumeration and bounded marker reads per registered provider per listing.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No orchestrator registry read; providers supplied membership and metadata together.",
+            "CriticalPathEffect": "Precedes metadata fan-out."
+          },
+          {
+            "Kind": "filesystem/database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_registeredSessionMetadata/_readDefaultChatProviderData; node/sessionDataService.ts:tryOpenDatabase",
+            "Operation": "Check/open per-session databases, read provider-data blobs, then perform existing persisted metadata overlays.",
+            "Cardinality": "One new default-backing read per eligible registered session, plus provider-side and overlay reads. Concurrent references may share an open database; a last-reference disposal closes it, so separate phases can reopen it.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Provider metadata reads and host overlays already existed, but not the added default-backing read phase for every registry entry.",
+            "CriticalPathEffect": "New provider-data reads precede exact provider lookup; overlays follow the metadata barrier."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:getChatMetadata/listLegacyChats",
+            "Operation": "Request metadata from the shared Copilot CLI client.",
+            "Cardinality": "N exact metadata requests for N non-provisional registered sessions with stored metadata on every listing, including warm listings. Previously one listSessions request supplied the batch.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One provider-wide listSessions call; exact metadata lookup was used for targeted restore.",
+            "CriticalPathEffect": "All must settle before the session list is returned."
+          },
+          {
+            "Kind": "IPC/serialization",
+            "Location": "src/vs/platform/agentHost/node/codex/codexAgent.ts:getChatMetadata/_readSession/listLegacyChats",
+            "Operation": "Cold exact lookup issues thread/read with includeTurns:true; successful responses serialize complete thread histories.",
+            "Cardinality": "Up to one request per cold registered session; warm resident runtimes answer from memory. Successful reads scale with aggregate transcript bytes; unsuccessful reads do not populate that cache.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Bounded paginated thread/list supplied lightweight metadata without catalog-wide transcript reads.",
+            "CriticalPathEffect": "Cold reads are newly awaited by the catalog-wide barrier."
+          },
+          {
+            "Kind": "filesystem/SDK",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:getChatMetadata/listLegacyChats",
+            "Operation": "SDK getSessionInfo and optional per-session overlay reads.",
+            "Cardinality": "One targeted SDK lookup per eligible registered Claude session instead of one SDK catalog enumeration; no independent claim about undocumented SDK-internal cost.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "SDK listSessions supplied the provider batch.",
+            "CriticalPathEffect": "Part of the same metadata barrier."
+          }
+        ],
+        "ScalingInput": "Eligible registered top-level sessions, excluding unavailable providers and idle provisional state; Codex successful cold-read payload size is total history size.",
+        "EffectiveConcurrency": "Provider initialization is shared/coalesced; the host starts all eligible exact lookups with unbounded Promise.all against each provider's shared client. The former Copilot batch shared project grouping and a Limiter(4).",
+        "CacheBehavior": "Registry migration markers avoid repeated bulk backfill. Copilot stored metadata/project caching does not avoid exact SDK metadata requests. Codex live runtime entries avoid warm reads. Ordinary listings do not coalesce their exact metadata fan-out across concurrent callers.",
+        "MechanismConfidence": "High: added host call path, exact request multiplicity, Codex includeTurns flag, and warm-cache differences are explicit.",
+        "MagnitudeUncertainty": "No measured latency; impact depends on catalog size, provider request cost, and successful cold Codex history reads.",
+        "Verdict": "Reported the loss of batched session-list metadata reads; kept provider-specific consequences in one root-cause finding."
+      },
+      {
+        "Scenario": "First registry migration or provider-native out-of-band discovery",
+        "CriticalPath": "The first list waits for every attempted provider backfill. Each sweep bulk-enumerates legacy identities, filters internal backings, serially registers eligible identities, and writes a completion marker.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem/database",
+            "Location": "src/vs/platform/agentHost/node/agentHostDatabase.ts:_ensureDatabase",
+            "Operation": "Lazily create/open agent-host.db and apply schema migration.",
+            "Cardinality": "One shared initialization per host database instance; an in-memory database is used without a durable root.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No host-level registry database; per-session databases already existed.",
+            "CriticalPathEffect": "First registry access awaits initialization."
+          },
+          {
+            "Kind": "IPC/SDK/filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_backfillProviderFromLegacyChats/_enumerateProviderSessions",
+            "Operation": "Use each provider's existing bulk legacy enumeration.",
+            "Cardinality": "One Copilot batch, bounded Codex thread/list pages, or one Claude SDK list per attempted provider sweep.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same bulk provider enumeration ran on ordinary session listings; the diff makes it migration/discovery work.",
+            "CriticalPathEffect": "Backfill waits for bulk enumeration."
+          },
+          {
+            "Kind": "filesystem/database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_isChatBacking; node/agentSessionRegistry.ts:registerIfNotTombstoned",
+            "Operation": "Read backing markers and register identities with an atomic tombstone check.",
+            "Cardinality": "Backing checks across enumerated identities; one registration per surviving identity, followed by one provider completion marker.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Host overlays filtered backing markers during listing but did not durably register every surviving identity.",
+            "CriticalPathEffect": "The first listing waits for this migration; forced discovery runs on its event path."
+          }
+        ],
+        "ScalingInput": "Provider-native legacy identities after internal backing/subagent filtering and deletion-tombstone checks.",
+        "EffectiveConcurrency": "Providers attempt backfill concurrently; filtering uses Promise.all; identity registrations are awaited sequentially and SQLite statements are serialized on one connection.",
+        "CacheBehavior": "Durable per-provider markers skip non-forced successful sweeps. Undefined/failed provider enumeration leaves the marker unset. Concurrent callers share a sweep; forced events can queue a follow-up, including another follow-up if a later event arrives during it.",
+        "MechanismConfidence": "High for scheduling and boundaries; no additional independently actionable migration defect established.",
+        "MagnitudeUncertainty": "Migration size and filesystem commit costs are unmeasured; unavailable SDKs defer authoritative enumeration rather than forcing a download in Claude/Codex legacy listing.",
+        "Verdict": "One-time durable migration is intentional. Its subsequent exact metadata fan-out is covered by the session-list finding; no separate migration finding."
+      },
+      {
+        "Scenario": "Create a default session and send its first message",
+        "CriticalPath": "Creation resolves configuration/isolation, provisions an exact default chat, persists its backing/registry identity, and resolves initial customizations. First send resolves working directories, selection updates, attachments, and a turn-start checkpoint before provider send.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_createProviderSession/_persistDefaultChatBacking/createSession",
+            "Operation": "Persist default provider data, any internal backing marker, and the session registry identity.",
+            "Cardinality": "Bounded writes per created session/backing, with one retry on registry/marker failures rather than catalog-sized work.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Providers owned session creation and persistence; the host did not write an authoritative registry/default-chat blob.",
+            "CriticalPathEffect": "Required creation persistence is awaited."
+          },
+          {
+            "Kind": "subprocess/filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_withIsolationSchema; node/agentSideEffects.ts:send path 1993–2021; node/shared/worktreeIsolation.ts",
+            "Operation": "Resolve Git isolation, create a deferred worktree when selected, resolve attachments, and capture a turn-start checkpoint.",
+            "Cardinality": "Worktree creation is per owning session scope, not per chat; checkpoint work follows the effective resolved repository/root set and attachments follow addressed sources.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same first-send worktree/attachment/checkpoint ordering existed; passing explicit context does not add another Git operation per chat.",
+            "CriticalPathEffect": "These existing operations precede provider materialization/send."
+          },
+          {
+            "Kind": "network/subprocess/IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_ensureClient; node/claude/claudeAgentSession.ts:pipeline; node/codex/codexAgent.ts:_materializeIfNeeded/_sendMessage",
+            "Operation": "Obtain an SDK if needed, initialize the provider runtime, create/resume the addressed conversation, and start its turn.",
+            "Cardinality": "SDK/download and shared-client startup are provider-global/coalesced, not one subprocess/download per registry entry. Conversation materialization is per exact chat and is guarded by provider lifetimes/materialize promises.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "SDK bring-up and first-turn provider operations already existed; exact-chat addressing replaces session-derived routing.",
+            "CriticalPathEffect": "Cold bring-up is required for first provider progress; prewarm may move part off the first-send critical path."
+          }
+        ],
+        "ScalingInput": "One created session, its actual working-directory/repository set, attachment sources, and initial plugin references.",
+        "EffectiveConcurrency": "Side-effect initialization and provider creation overlap; model/agent updates run in parallel, then checkpoint/send ordering is preserved. Provider materialization uses lifetime/sequence guards.",
+        "CacheBehavior": "Warm SDK/client state avoids download/startup; materialization and prewarm are shared per runtime. Initial customization discovery/controllers are reused; host durability writes are bounded per creation.",
+        "MechanismConfidence": "High: first-send ordering and bounded persistence are explicit.",
+        "MagnitudeUncertainty": "Cold SDK download, Git worktree, and repository checkpoint duration vary; no evidence that the context relocation independently multiplies those boundaries.",
+        "Verdict": "No separate regression in bounded default-session creation or first-send work; later idle retention and catalog-membership fan-out are reported separately."
+      },
+      {
+        "Scenario": "Add peer chats, fork conversations, or branch a side chat",
+        "CriticalPath": "A requested exact backing is created/forked, its catalog/backing data is persisted, and membership is published. Membership publication additionally starts active-client fan-out work; that plugin work can continue in the background.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/SDK/filesystem",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:chat creation; node/claude/claudeAgent.ts:_forkChat; node/codex/codexAgent.ts:_startChatBacking/_forkChatBacking",
+            "Operation": "Create a backing, or read/fork/trim the exact source conversation.",
+            "Cardinality": "One backing operation per requested chat; fork work scales with that source history. Codex can perform source read, fork, conditional rollback, and conditional turn-ID-mapping read.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Copilot/Claude peer/fork operations and Codex session forking already performed source-specific work; Codex fresh peers are newly supported rather than repeated existing operations.",
+            "CriticalPathEffect": "Backing identity is awaited before durable catalog publication."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/codex/codexAgent.ts:_forkChatBacking",
+            "Operation": "Copy a source managed scratch directory when an independent fork must own its own directory.",
+            "Cardinality": "One recursive copy per fork with a managed source directory, scaling with source directory bytes/files, not all sessions or chats.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Codex forks did not clone the managed scratch directory. This diff explicitly gives the fork an independent owned directory.",
+            "CriticalPathEffect": "The fork waits for this isolation copy."
+          },
+          {
+            "Kind": "database/serialization",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_enqueuePeerChatCatalogWrite/_applyPeerChatCatalogWrite/_markChatBacking",
+            "Operation": "Serialize a per-session catalog read-modify-write and mark an internal backing.",
+            "Cardinality": "One catalog mutation per requested create/data change/dispose; JSON size is that session's peer catalog. Same-session writes are ordered, not performed for every top-level session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Per-session serialized catalog writes and backing markers already existed; the diff tightens completion/error handling and fixes settled queue-entry retention.",
+            "CriticalPathEffect": "Durability is awaited for creation; data-change writes follow their event path."
+          },
+          {
+            "Kind": "filesystem/other",
+            "Location": "src/vs/platform/agentHost/node/agentSideEffects.ts:SessionChatAdded/_fanOutActiveClient; node/claude/claudeAgent.ts:_syncClientCustomizations; node/agentPluginManager.ts:_syncPlugin",
+            "Operation": "Repeatedly synchronize unchanged client plugins for every catalog chat; warm hits perform local existence checks and progress publications.",
+            "Cardinality": "C*n*K operations for one addition to n distinct chats with C clients and K plugin references; O(C*K*N^2) across N sequential additions. A successful cold plugin copy is generally shared once per URI/revision; warm checks are not coalesced.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Membership additions did not re-submit the whole existing catalog's unchanged contributions.",
+            "CriticalPathEffect": "Mostly background work, but adds shared per-URI queues and CPU/I/O while conversations run."
+          }
+        ],
+        "ScalingInput": "Distinct catalog chats after URI deduplication, active clients, plugin references, exact fork source history, and managed-directory bytes.",
+        "EffectiveConcurrency": "Different chat backings can proceed independently; host catalog mutations serialize per owning session. Plugin references run concurrently across URIs but every operation for one URI is queued sequentially, not joined. Claude source fork deliberately avoids waiting behind the source's active turn.",
+        "CacheBehavior": "Plugin nonce/LRU cache suppresses repeated copies but still checks existence per repeated sync. Copilot controller input equality suppresses its unchanged syncs; Claude's setter does not. Catalog mutations are ordered per session and settled entries now clear.",
+        "MechanismConfidence": "High for the reported full-catalog resubmission; managed-directory copying is a bounded intentional isolation operation, not an independently proven redundant regression.",
+        "MagnitudeUncertainty": "Chat/plugin counts, directory sizes, and local filesystem timings are unmeasured; no claim of a plugin-tree copy per warm chat.",
+        "Verdict": "Reported quadratic membership-triggered Claude customization work. Did not report intentional exact-backing creation/forking or managed-directory isolation."
+      },
+      {
+        "Scenario": "Restore a saved session and view peer/subagent history",
+        "CriticalPath": "Parent restore obtains targeted metadata/default history and persisted overlays. Peer summaries are registered first; exact peer backing/history is loaded only on demand. A subagent request joins parent restore and then resolves its exact spawn edge and child transcript.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem/database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:restoreSession/_restorePeerChatsFromCatalog",
+            "Operation": "Read parent metadata/catalog and per-peer titles/drafts.",
+            "Cardinality": "One parent metadata/catalog phase, then title/draft reads per catalog entry; no eager SDK history load for every peer.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Persisted metadata and peer catalogs were restored previously; the changed implementation preserves lazy backing/history materialization.",
+            "CriticalPathEffect": "Summary metadata is awaited during parent restore; peer content is off that path until requested."
+          },
+          {
+            "Kind": "IPC/SDK/serialization",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_materializeRestoredPeerChat; node/codex/codexAgent.ts:_getChatMessages/_resumeSession/_readSession; node/copilot/copilotAgentSession.ts:message reconstruction",
+            "Operation": "Read/reconstruct the requested transcript; Codex resumes an unresumed runtime before its history read.",
+            "Cardinality": "Per requested exact chat, not per registered session. Codex's resume is joined by resumePromise; Copilot parent event reconstruction is memoized between parent and subagent consumers.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Requested histories already crossed provider boundaries. Codex formerly attempted thread/read directly without this explicit history-path resume; its first-send resume existed already.",
+            "CriticalPathEffect": "Requested content waits for its own history. Newly added Codex resume is on this demand path."
+          },
+          {
+            "Kind": "SDK/filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_readSubagentMessages; node/claude/claudeSubagentResolver.ts:ResultMatchStrategy/getSubagentTranscript",
+            "Operation": "Resolve a child agent ID and read its transcript. Result matching is an added fallback after cheaper strategies fail.",
+            "Cardinality": "Cached/mapped child ID normally leads to one requested child transcript. If the added result fallback is reached, it lists children and scans up to that parent's child count serially. A missing live parent uses a temporary registry and parent reconstruction.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Text/prompt/native child resolution and transcript reads existed; result matching adds recovery for a previously unresolved child, not an unconditional scan on every restore.",
+            "CriticalPathEffect": "Only the requested unresolved child waits for fallback reads."
+          }
+        ],
+        "ScalingInput": "Requested histories, parent transcript size, catalog summaries, and child count only on unresolved fallback cases.",
+        "EffectiveConcurrency": "Parent config/customization/metadata phases overlap; summary title/draft reads run concurrently. Exact peer resolution joins per resource; Claude fallback child probes are sequential; SDK runtime lifetimes sequence same-chat changes.",
+        "CacheBehavior": "Host restore and exact chat resolution are in-flight joined and state-cached. Peer content remains lazy. Copilot shares parent reconstruction; Claude uses live child mappings when available, temporary mappings otherwise. Codex resumePromise prevents concurrent resumes.",
+        "MechanismConfidence": "High for demand-driven paths and caching; no independently redundant ordinary-restore mechanism beyond the reported catalog-wide metadata usage.",
+        "MagnitudeUncertainty": "Ambiguous child-resolution frequency and history sizes are unknown. The result fallback enables a formerly unresolved transcript, so its extra required work alone is not a regression finding.",
+        "Verdict": "No separate high-confidence restore finding; explicitly rejected the false claim that Copilot replays the full parent once per child."
+      },
+      {
+        "Scenario": "Update active-client contributions, session configuration, and customization settings",
+        "CriticalPath": "Client state changes persist session configuration and distribute contribution changes to exact host-known chats. Provider runtime changes are sequenced per addressed runtime; plugin synchronization may finish asynchronously.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database/serialization",
+            "Location": "src/vs/platform/agentHost/node/agentSideEffects.ts:SessionConfigChanged/_persistSessionFlag; node/agentConfigurationService.ts:updateSessionConfig",
+            "Operation": "Serialize and persist changed configuration values.",
+            "Cardinality": "One per-session metadata update per accepted configuration action, rather than per-chat persisted configuration copies.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Accepted session configuration actions already persisted a shared configuration scope.",
+            "CriticalPathEffect": "Event persistence is asynchronous; provider config visibility follows the accepted host state."
+          },
+          {
+            "Kind": "filesystem/SDK",
+            "Location": "src/vs/platform/agentHost/node/agentSideEffects.ts:_fanOutActiveClient; node/claude/claudeAgent.ts:_syncClientCustomizations; node/codex/codexAgent.ts:active-client customization sync",
+            "Operation": "Apply changed contributions to each addressed chat; synchronize plugin revisions and adopt them in live runtimes.",
+            "Cardinality": "C*n assignments for an actual client update over n deduplicated chats; K plugin references per assignment. Shared plugin cache usually performs one successful copy per revision, followed by warm existence checks; no universal per-chat copy claim.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Session-scoped handles/provider propagation applied client changes; the host now owns exact-chat fan-out.",
+            "CriticalPathEffect": "Mostly asynchronous contribution refresh; live runtime operations queue per runtime."
+          }
+        ],
+        "ScalingInput": "Actual client/configuration update frequency, deduplicated host catalog size, and plugin revisions.",
+        "EffectiveConcurrency": "Fan-out traverses known chats synchronously and kicks off provider work. Same plugin URI operations serialize globally; live Claude runtime adoption serializes per SDK session.",
+        "CacheBehavior": "Plugin manager has bounded LRU/nonce caching and per-URI serialization. Copilot additionally deduplicates unchanged customization inputs; new handles retain host snapshots needed for exact runtime reapplication.",
+        "MechanismConfidence": "High for scope and fan-out; required propagation on actual contribution changes is distinct from unnecessary repeated propagation on ChatAdded.",
+        "MagnitudeUncertainty": "Typical client-update frequency and plugin sizes are unmeasured.",
+        "Verdict": "No separate finding for required actual-client-change fan-out; redundant membership-triggered fan-out is already reported."
+      },
+      {
+        "Scenario": "Idle eviction, permanent chat/session disposal, and host shutdown",
+        "CriticalPath": "Idle eviction waits for grace/subscriber/restore/active-turn guards, captures chats, drops cached state, and starts non-destructive provider release. Permanent disposal visits peers before default, preserves retry ordering, removes durable resources, and tombstones registry membership.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/SDK",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_releaseSession/_disposeSession; node/copilot/copilotAgent.ts:_releaseChat; node/claude/claudeAgent.ts:_releaseChat; node/codex/codexAgent.ts:_teardownSessionInMemory",
+            "Operation": "Destroy/release exact SDK sessions or unsubscribe Codex threads.",
+            "Cardinality": "One addressed release/disposal attempt per captured chat, including guards/no-ops for absent/active/provisional runtimes; shared provider processes remain shared.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Providers exposed session-level release/disposal and owned sibling handling; the host now explicitly sequences exact chats.",
+            "CriticalPathEffect": "Idle release is fire-and-forget but a subsequent restore observes its in-flight ordering. Permanent disposal awaits teardown."
+          },
+          {
+            "Kind": "filesystem/other",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgent.ts:_getOrCreateActiveClient/_releaseChat/_finalizeConfigurationScope; node/copilot/sessionCustomizationDiscovery.ts:_reconcileWatchers",
+            "Operation": "Scope controllers retain customization data, root-config/file-change listeners, and discovery watch registrations beyond idle release.",
+            "Cardinality": "One retained controller per distinct visited Copilot scope; native filesystem watches may be deduplicated, but per-session controllers/listeners remain reachable.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Session-level release disposed and deleted the ActiveClient/plugin controller, releasing its owned discovery state.",
+            "CriticalPathEffect": "Not awaited user work: retained listeners can trigger background discovery after cached state/SDK entries are gone."
+          },
+          {
+            "Kind": "filesystem/database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:disposeSession; node/agentHostDatabase.ts:tombstoneAndUnregisterSession; provider scope-finalization helpers",
+            "Operation": "Permanently remove provider/session data and managed scratch directories, and atomically tombstone/unregister a deleted identity.",
+            "Cardinality": "Per deleted session/chat and owned directory; scope cleanup occurs when final destructive membership is removed. No deletion per warm listing.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Provider/session durable deletion already existed; host registry tombstones and explicit exact-chat lifecycle ordering are new.",
+            "CriticalPathEffect": "Permanent teardown awaits required durable changes; idle release preserves durable backing/worktree data."
+          }
+        ],
+        "ScalingInput": "Distinct sessions visited during one long-lived host, exact live chats per session, and owned-directory bytes only on destructive deletion.",
+        "EffectiveConcurrency": "Host releases/disposes captured chats sequentially and still visits siblings after an error. Provider lifetimes/sequencers recheck active turns and serialize exact-runtime release/restore. Different session evictions may overlap.",
+        "CacheBehavior": "Idle eviction intentionally preserves durable bindings/catalogs for restore. The new Copilot path fails to release independently owned customization controllers; destructive finalization and shutdown do dispose them. Settled peer-catalog write-map entries now clear correctly, recorded separately as an internal regression fix.",
+        "MechanismConfidence": "High: state removal has no active-client-removal event, CopilotChatEntry owns the SDK entry/autorun rather than the shared controller, and the only active-client-map deletion is destructive finalization.",
+        "MagnitudeUncertainty": "Total retained bytes and native watcher sharing vary; retained per-session objects/listeners and lifetime scaling are explicit.",
+        "Verdict": "Reported Copilot scope-controller retention after idle eviction. Recorded the fixed peer-catalog promise identity leak as internal learning, not a new finding."
+      },
+      {
+        "Scenario": "Renderer adapters, settings/completion UI, protocol forwarding, and periodic model refresh",
+        "CriticalPath": "Existing protocol requests and customization/model projections complete before UI consumers receive their results. The changed renderer helpers select exact subagent resources without adding history retrieval or a new render loop.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/SDK",
+            "Location": "src/vs/platform/agentHost/browser/remoteAgentHostProtocolClient.ts; node/agentHostSkillCompletionProvider.ts:_getCandidates; node/agentModelRefreshScheduler.ts",
+            "Operation": "Existing protocol request forwarding, customization snapshot lookup for completion candidates, and scheduled model refresh.",
+            "Cardinality": "Same request/refresh triggers as before; metadata/import relocation does not add a provider call per UI row or timer. Completion lookup now addresses the default chat explicitly.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same service/protocol boundaries and model scheduler existed; changed adapter patches are import/type relocations.",
+            "CriticalPathEffect": "Completion results await the existing customization lookup; periodic refresh is off interaction critical paths."
+          }
+        ],
+        "ScalingInput": "Actual protocol/completion requests and periodic provider refresh triggers, not session catalog rows.",
+        "EffectiveConcurrency": "Existing shared refresh promises and protocol behavior are preserved; no introduced synchronous UI loop or new IPC fan-out found in these adapter changes.",
+        "CacheBehavior": "Provider model-refresh coalescing and last-known catalog behavior remain; customization snapshot/controller reuse remains. Richer context alone was not treated as proof of extra expensive work.",
+        "MechanismConfidence": "High that inspected adapter hunks do not change boundary frequency; SDK-internal snapshot costs remain outside direct repository visibility.",
+        "MagnitudeUncertainty": "No profiling; no duration claim for existing completion/model paths.",
+        "Verdict": "No high-confidence performance regression in renderer/protocol adapters or model scheduler."
+      }
+    ],
+    "Summary": "Completed the performance-review pass against PR #329633, base 802ccf1e430594da0836a36d8095d538361eb9dd and head 675bfbd56de910baf8efa75a42248a812a6f7ad7. Inspected the complete 139-file paginated inventory, relevant production diff pages, surrounding ownership/call paths, and targeted test invariants. Submitted three diff-introduced findings: session-list exact-read fan-out, Copilot idle controller retention, and repeated full-catalog customization synchronization on chat addition. Recorded one concrete fixed queue-map retention regression with base blame provenance. Review remained read-only and static; no benchmark timings were invented. External SDK internals and the oversized supporting guide could not be fully inspected through bounded repository tools."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-25T00:58:52.560840692Z",
+    "CompletedAt": "2026-12-25T01:07:15.336304844Z",
+    "WallClockMilliseconds": 502775,
+    "ModelCalls": 24,
+    "InputTokens": 2900401,
+    "OutputTokens": 22107,
+    "TotalTokens": 2922508,
+    "ReasoningTokens": 4622,
+    "CacheReadTokens": 2483902,
+    "CacheWriteTokens": 416427,
+    "APIDurationMilliseconds": 386791,
+    "ToolCalls": 231,
+    "NanoAIUnits": 86366330000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 2483902,
+      "cache_write": 416427,
+      "input": 72,
+      "output": 22107
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

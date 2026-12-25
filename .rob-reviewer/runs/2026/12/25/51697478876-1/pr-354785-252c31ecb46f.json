@@ -1,0 +1,227 @@
+{
+  "PullRequest": {
+    "Number": 354785,
+    "Title": "Claude: cancel sends that are still waiting when their chat is aborted",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\r\n* Read our Pull Request guidelines:\r\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\r\n* Associate an issue with the Pull Request.\r\n* Ensure that the code is up-to-date with the `main` branch.\r\n* Include a description of the proposed changes and how to test them.\r\n--\u003e\r\n\r\n## What a user could hit\r\n\r\nIn a Claude agent chat: cancel a turn, send another message, and cancel again while the first turn is still unwinding (for example while its Claude runtime is still restarting). The second message is still sent to Claude and runs, even though the user cancelled it.\r\n\r\n## Cause\r\n\r\n`ClaudeAgent` runs the sends of a chat one at a time through a per-chat sequencer. A send that arrives while an earlier send of the same chat is still running waits there and has not reached the Claude pipeline yet. Aborting the chat only reaches the running send through the pipeline, so nothing cancels the waiting one. When the running send finishes unwinding, the waiting send starts as if nothing had happened and submits its prompt. This happens on main.\r\n\r\n## Change\r\n\r\nIn `claudeAgent.ts`, each send registers its own `CancellationTokenSource` for its chat while it waits in the sequencer. When its turn comes it removes and disposes that source and rejects with a cancellation if it was cancelled. `_abortSession` cancels every send waiting for that chat before anything else, so the cancel reaches sends that have not started yet. A send made after the abort is not waiting when the abort runs, so it is not affected.\r\n\r\nScope of an abort: `chats.abort` carries no turn id, so the agent relies on the host having at most one live turn per chat and cancels every send waiting for the chat. That includes a waiting send of a turn the host has already superseded, which on main would otherwise still run and stream into a turn that is no longer active.\r\n\r\nNo interface, protocol or SDK change.\r\n\r\n## Tests\r\n\r\nNew unit tests in `src/vs/platform/agentHost/test/node/claudeAgent.test.ts` (suite \"aborts around a held rebuild\"), through the real `ClaudeAgent` send and abort entry points, using explicit barriers and no sleeps:\r\n- **a send cancelled while a send's own restart is starting is not submitted.**\r\n- **one abort cancels the running send and every send waiting behind it in the same chat.**\r\n\r\nWithout the change, both fail: the cancelled or waiting send completes, a third Claude runtime is started, and its prompt reaches the SDK.\r\n\r\nValidation (Windows, run locally; no live Claude chat was run):\r\n- `pnpm run typecheck-client`: passed.\r\n- `pnpm run define-class-fields-check`: passed.\r\n- `pnpm run oxlint src\\vs\\platform\\agentHost\\node\\claude\\claudeAgent.ts src\\vs\\platform\\agentHost\\test\\node\\claudeAgent.test.ts`: passed.\r\n- `scripts\\test.bat --runGlob 'vs/platform/agentHost/test/node/**/claude*.test.js' --reporter dot`: 899 passing, 1 pending.\r\n- The suite's three tests, 10 runs in a row: all passed each time.\r\n- Claude Agent Host E2E in strict replay (`AGENT_HOST_TEST_PROFILE=full`, no recording or snapshot update), SDK 0.3.304, run before the latest changes of [#354691](https://github.com/microsoft/vscode/pull/354691) were merged into this branch: `.\\scripts\\test-integration.bat --run src\\vs\\platform\\agentHost\\test\\node\\e2e\\providers\\claudeAgentHostE2E.integrationTest.ts --reporter spec`: 143 passing, 0 failing, 30 pending.\r\n\r\nThis PR is stacked on [#354691](https://github.com/microsoft/vscode/pull/354691) only because the two share the `startedSession` test helper in that suite.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354785",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "TylerLeonhardt",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "f5b2b95fc58245ca7c5f0b3f99eca15ae33e18fe",
+    "HeadRef": "tyleonha/claude-cancel-waiting-sends",
+    "HeadSHA": "252c31ecb46fdf32ba708675c6418a2b313b70d1",
+    "CreatedAt": "2026-12-24T19:52:43Z",
+    "UpdatedAt": "2026-12-25T00:48:42Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 2409,
+      "BasePath": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "BaseLine": 2398,
+      "IntroducingPath": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "IntroducingCommit": "150119bd223150e10f6bf341435e680cd8f26d4b",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceCategory": "subprocess",
+      "Mechanism": "A per-chat sequencer retained sends outside the pipeline's cancellation scope. After an abort during an earlier send's held restart, queued cancelled turns still entered SDK recovery and prompt execution. A cancelled cohort could cause one unnecessary subprocess restart followed by its queued prompts executing serially, consuming runtime/model work and delaying a subsequent legitimate send.",
+      "Symptom": "Unnecessary Claude runtime startup and execution of already-cancelled queued prompts after an aborted held rebuild; their serialized execution occupies the chat's send sequencer and delays subsequent legitimate messages. Supported by static call-path evidence and explicit startup/prompt assertions, not measured timing.",
+      "FixedBehavior": "Register each not-yet-started send under its exact chat, mark those sources cancelled synchronously on chat abort, then reject cancelled callbacks before entering runtime resolution or SDK send. This avoids all cancelled waiting prompts and the extra recovery startup for the first waiting send; subsequent waiting sends would otherwise normally share that recovered runtime.",
+      "Evidence": "The base _sendMessage queues the entire resolution/send callback at line 2398 without a cancellation gate; _abortSession previously reached only the live session. AgentSideEffects.ts:2081 dispatches abort outside send dispatch, and :2491 awaits provider send completion, so a later turn can already be waiting behind an unwinding earlier turn. ClaudeSdkPipeline.abort():588-618 marks recovery necessary, and _rebindQuery():803-811 leaves _needsRebind true when a held restart is aborted. The uncancelled queued callback would then reach ClaudeAgentSession.send():1090-1119 and pipeline.send():519-546, recovering through ClaudeAgentSession.rematerialize():784 (SDK startup) and delivering its prompt. The added tests at claudeAgent.test.ts:9613-9656 exercise this path and assert only two startups and no waiting prompt, instead of a third startup and a submitted waiting prompt. The added cancellation check at claudeAgent.ts:2409 rejects before session resolution, prompt construction, or send. Blame resolves the old ungated queue line to the supplied introducing commit.",
+      "Confidence": 0.94
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "cleanup-lifecycle",
+      "unbounded-retention",
+      "repeated-work",
+      "boundary-fanout",
+      "serialization-allocation",
+      "concurrency-burst"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Send an ordinary Claude chat turn, including first materialization and cold restore.",
+        "CriticalPath": "The host resolves attachments/contributions and any required checkpoint before provider dispatch. Provider dispatch waits for the per-backing sequencer, resolves the live session, materializes/resumes if necessary, reconciles configuration, delivers the prompt, and waits for the SDK result. A working-directory overlay write follows the result before send resolves. Baseline checkpoint capture launched by materialization is not awaited on this provider path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:materialize/rematerialize; claudeAgentSdkService.ts:startup",
+            "Operation": "Launch or rebuild the Claude SDK runtime.",
+            "Cardinality": "One startup for a cold/provisional runtime; ordinary warm sends reuse it. Configuration changes or recovery may require a rebuild, as before.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same initialization, reuse, and rebuild placement/count for uncancelled sends.",
+            "CriticalPathEffect": "Runtime initialization must complete before prompt delivery."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_createProvisionalChatSession/_recreateMissingScratchFolder; claudeAgentSdkService.ts:_getSdk/_loadSdk",
+            "Operation": "Read restored SDK session information, recreate a recorded scratch directory if applicable, and load SDK module files.",
+            "Cardinality": "Session-info read on cold wrapper recreation; scratch mkdir per applicable send; SDK module load only until successful cached resolution.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical cold and warm paths; new tracking does not invoke these operations.",
+            "CriticalPathEffect": "Applicable cold-resolution and scratch-directory operations precede send."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSdkService.ts:_loadSdk; claudeAgent.ts:_sendMessage -\u003e ClaudeAgentSession.send",
+            "Operation": "Download the SDK on an uncached permitted load and run the user prompt through the Claude runtime/model transport.",
+            "Cardinality": "SDK download only for an unavailable package; one prompt delivery per noncancelled send, with SDK-controlled model/tool exchanges.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same download eligibility and prompt delivery for ordinary sends.",
+            "CriticalPathEffect": "Applicable package availability precedes startup; SDK result completion remains on the turn path."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSessionMetadataStore.ts:read/write; claudeAgent.ts:_sendMessage/_persistSessionOverlay",
+            "Operation": "Read the persisted overlay on cold recreation and persist materialization or updated working directories.",
+            "Cardinality": "One database reference with six parallel metadata reads on cold overlay read; one grouped materialization write, and one working-directory metadata field after a send when supplied.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same field grouping and boundary counts.",
+            "CriticalPathEffect": "Cold reads/materialization writes precede send; final working-directory write precedes callback completion."
+          }
+        ],
+        "ScalingInput": "Number of active chats, sends per chat, prompt/attachment size, and working-directory/customization count. Same-backing sends remain serialized; the new bookkeeping has one source per not-yet-started send, not per attachment or directory.",
+        "EffectiveConcurrency": "SequencerByKey runs one callback per resolved SDK backing key (or chat key if no backing), with independent keys potentially concurrent. No global startup limiter is added or removed. Metadata fields are submitted together using Promise.all through one database reference.",
+        "CacheBehavior": "Live sessions and ready pipelines are reused. SDK bindings cache resolved successful loads; failures can retry, and no new negative cache is introduced. Cold restore still reads the existing overlay and SDK session info. Completed callbacks remove their source and SetMap deletes empty chat buckets.",
+        "MechanismConfidence": "High: added lines only register/delete a small cancellation source and check its flag; all ordinary expensive call sites and scheduling remain unchanged.",
+        "MagnitudeUncertainty": "No measured allocation or latency data. The added source/token objects are small, have no parent or cancellation listeners, and are removed before expensive work, so their existence alone does not establish a regression.",
+        "Verdict": "No reportable regression: bounded constant bookkeeping per outstanding send without additional expensive boundaries or hotter scheduling."
+      },
+      {
+        "Scenario": "Abort while a Claude restart is held and another turn is already queued behind it.",
+        "CriticalPath": "Abort synchronously marks all currently waiting sends for the exact chat, then interrupts the running session. Waiting callbacks still await the earlier sequencer entry, but now reject before resolving a session or submitting a prompt. The earlier held restart must unwind before the next legitimate send can acquire the sequencer.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:abort/_interruptAndAbort",
+            "Operation": "Interrupt the current query and dispose its warm runtime.",
+            "Cardinality": "One existing interrupt/shutdown operation for the running query; overlapping pipeline aborts join the existing operation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Abort already interrupted/disposed the running query with the same coalescing.",
+            "CriticalPathEffect": "Abort awaits the existing query interruption and shutdown; a held restart can still delay sequencer release."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_sendMessage:2409; claudeAgentSession.ts:rematerialize:784",
+            "Operation": "Previously, the first cancelled waiting send entered recovery and started an unnecessary runtime; now it is rejected before that boundary.",
+            "Cardinality": "For the held-aborted-restart reproduction, one avoided recovery startup for the cancelled waiting cohort, not one startup per waiting send. Added tests assert two total startups rather than a third.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The queued callback had no cancellation gate and could restart the runtime after the earlier abort.",
+            "CriticalPathEffect": "Avoids recovery startup and the cancelled cohort's execution occupying the sequencer ahead of a legitimate send."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:send -\u003e claudeSdkPipeline.ts:send/_queue.push",
+            "Operation": "Deliver waiting user prompts to the SDK runtime, which can execute model/tool work.",
+            "Cardinality": "Previously W cancelled waiting prompts could be delivered serially; now zero prompts from the aborted waiting cohort reach this boundary.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Pipeline-only abort could not see provider-sequencer callbacks that had not started.",
+            "CriticalPathEffect": "Avoids cancelled turn execution and its serialization ahead of subsequent sends."
+          }
+        ],
+        "ScalingInput": "W already-dispatched, not-yet-started sends for the aborted chat. Realistic reproduction has one waiting send; rapid cancel/send cycles can leave several. The abort scan is O(W), not proportional to all chats. Without the fix, the first waiting send can recover the runtime once and the remaining waiting sends normally reuse it while delivering W prompts serially.",
+        "EffectiveConcurrency": "Abort bypasses the per-key sequencer; cancellation flag writes are synchronous and listener-free. Waiting sends remain serialized and do not produce a new subprocess burst. The running session's existing abort operation coalesces overlapping aborts.",
+        "CacheBehavior": "Sources cancelled before token access use the shared Cancelled token and allocate no emitter. Sources remain indexed only until their queued callbacks begin, where they are deleted/disposed even on cancellation. The change prevents the first cancelled waiting send from rebuilding a dead runtime; it does not invalidate warm runtimes for other chats.",
+        "MechanismConfidence": "High: the guard precedes _ensureResolvedChatSession and session.send; the pipeline marks recovery necessary on abort, and the two added barrier-based tests directly assert suppressed prompts/startups.",
+        "MagnitudeUncertainty": "No timing measurements or live SDK run were available. Queue depth and model/tool duration vary; the avoided startup/prompt mechanism is explicit.",
+        "Verdict": "No new regression. This removes concrete wasted runtime and cancelled prompt work; a regression-fix provenance record was submitted separately."
+      },
+      {
+        "Scenario": "Send a fresh turn after the abort, including another chat's simultaneous turn.",
+        "CriticalPath": "A newly dispatched send receives a new source after the synchronous abort scan and waits for any preceding work under its backing key. It then follows unchanged recovery and prompt execution. Other chat buckets are not traversed by that abort.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:send/_rebindQuery; claudeAgentSession.ts:rematerialize",
+            "Operation": "Recover the previously aborted runtime for the next legitimate turn.",
+            "Cardinality": "One required recovery startup for the first legitimate send when the runtime needs recovery; later sends share the recovered runtime.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The next send also required recovery; previously cancelled queued sends could perform it unnecessarily first.",
+            "CriticalPathEffect": "Recovery must complete before the fresh prompt runs."
+          },
+          {
+            "Kind": "IPC/network/database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_sendMessage; claudeSdkPipeline.ts:send; claudeSessionMetadataStore.ts:write",
+            "Operation": "Deliver the fresh prompt, await its result, and persist supplied working directories.",
+            "Cardinality": "One SDK prompt per fresh send and one grouped working-directory metadata update when supplied; SDK-owned network exchanges are unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical delivery and persistence for fresh noncancelled sends.",
+            "CriticalPathEffect": "Result and applicable metadata update still precede callback completion."
+          }
+        ],
+        "ScalingInput": "Fresh sends after cancellation and independent chats. Multiplicity is per actual backing key, not per cancellation source.",
+        "EffectiveConcurrency": "Existing per-backing serialization is preserved; different keys can execute concurrently as before. No newly introduced global lock, limiter, or burst.",
+        "CacheBehavior": "Cancellation is stored on individual sources, not a sticky chat cancellation flag. A post-abort send is unaffected unless a later abort explicitly cancels it. Warm runtime reuse/recovery and SDK binding cache behavior are unchanged.",
+        "MechanismConfidence": "High: abort enumerates only the existing exact-chat SetMap bucket synchronously, and every later send allocates a distinct source.",
+        "MagnitudeUncertainty": "No measured cross-chat throughput or startup latency; scheduling and expensive call counts are unchanged.",
+        "Verdict": "No reportable regression: post-abort recovery remains necessary work and other chats retain previous concurrency."
+      },
+      {
+        "Scenario": "Drain queued sends, close chats, and shut down/dispose the agent.",
+        "CriticalPath": "Shutdown aborts provisional runtimes and disposes live sessions through the existing dispose sequencer, then clears chat/client ownership. Dispose aborts live controllers, disposes chat maps, and releases the proxy. Waiting send entries are removed at callback entry as the pre-existing send queue drains.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:shutdown/_disposeLiveSession/dispose; claudeSdkPipeline.ts:_interruptAndAbort",
+            "Operation": "Abort/interrupt and dispose live runtime resources before proxy teardown.",
+            "Cardinality": "Existing per-live-session cleanup, with pipeline abort coalescing; the new map causes no additional runtime cleanup calls.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same per-session cleanup and proxy release.",
+            "CriticalPathEffect": "Shutdown waits for the existing async teardown; synchronous dispose preserves wrapper-before-proxy ordering."
+          }
+        ],
+        "ScalingInput": "Number of live runtimes and outstanding queued sends, rather than lifetime number of completed turns/chats.",
+        "EffectiveConcurrency": "Shutdown retains Promise.all across live sessions and per-session disposal serialization. Send queue error handling still proceeds to later callbacks after rejection. No new shutdown boundary or ordering change.",
+        "CacheBehavior": "SetMap.delete removes empty buckets; no cancellation listeners or heavyweight session graphs are attached to sources. A stalled pre-existing sequencer can retain queued callbacks already; this diff adds only a small source per such callback, not an additional long-lived session owner.",
+        "MechanismConfidence": "High for bounded completed-send ownership: map deletion and source disposal happen before any awaited session work, and empty buckets are evicted by SetMap. Any indefinitely stalled queue retention is pre-existing except for the small source.",
+        "MagnitudeUncertainty": "No heap measurements. Extreme outstanding queue sizes or a permanently stalled runtime are possible, but no concrete materially amplified memory mechanism is established.",
+        "Verdict": "No reportable cleanup or retention regression; lack of separately clearing the waiting map at shutdown does not establish new substantial retained resources."
+      }
+    ],
+    "Summary": "Completed the distinct performance-review pass across the full two-file inventory and every diff page, tracing host send/abort callers, per-key sequencing, cancellation implementation, map eviction, runtime recovery, SDK load caching, metadata boundaries, and shutdown ownership. No high-confidence diff-introduced performance findings qualified. Recorded the concrete removal of wasted cancelled-send runtime recovery through report_regression_fix with base-line blame provenance. Static read-only review; external SDK timings were not measured, and the supporting performance guide tool output was truncated."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-25T00:55:23.661851083Z",
+    "CompletedAt": "2026-12-25T00:58:48.005389136Z",
+    "WallClockMilliseconds": 204343,
+    "ModelCalls": 10,
+    "InputTokens": 340500,
+    "OutputTokens": 6411,
+    "TotalTokens": 346911,
+    "ReasoningTokens": 1319,
+    "CacheReadTokens": 283115,
+    "CacheWriteTokens": 57355,
+    "APIDurationMilliseconds": 120548,
+    "ToolCalls": 40,
+    "NanoAIUnits": 23586900000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 283115,
+      "cache_write": 57355,
+      "input": 30,
+      "output": 6411
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
