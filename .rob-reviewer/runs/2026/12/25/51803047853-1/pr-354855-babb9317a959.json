@@ -1,0 +1,220 @@
+{
+  "PullRequest": {
+    "Number": 354855,
+    "Title": "files: detect GB18030 when encoding guessing is inconclusive",
+    "Body": "Fixes #354649\r\n\r\nWith the default candidate list, `jschardet` can return no guess for GB18030 text containing rare characters. VS Code then opens the file using the default encoding, usually UTF-8.\r\n\r\nWhen there is no guess and no configured candidate, look for a GB18030 four-byte sequence. Only select GB18030 if the sample is not valid UTF-8 and decoding and re-encoding it reproduces the original bytes. Existing guesses and explicit candidate lists still take precedence.\r\n\r\n[Manual verification steps and sample](https://github.com/microsoft/vscode/issues/354649). The full sample round-tripped through the VS Code encoding and decoding streams in both GB18030 and UTF-8. The UI flow was not run.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/354855",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "f5b2b95fc58245ca7c5f0b3f99eca15ae33e18fe",
+    "HeadRef": "agents/fix-vscode-issue-354649",
+    "HeadSHA": "babb9317a9596892bc6cd4d79a9ea5ebdfd7c86d",
+    "CreatedAt": "2026-12-25T13:51:09Z",
+    "UpdatedAt": "2026-12-25T14:35:15Z",
+    "MergedAt": null,
+    "Labels": [
+      "file-encoding"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/services/textfile/common/encoding.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 217,
+      "BasePath": "src/vs/workbench/services/textfile/common/encoding.ts",
+      "BaseLine": 207,
+      "IntroducingPath": "src/vs/base/node/encoding.ts",
+      "IntroducingCommit": "789a757de65daf22bc1f884ca49e631312e33ee2",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "cpu",
+      "Mechanism": "Two concurrent createDecoder invocations for the same already-ended input duplicate whole-buffer copying and up to 64 KiB of encoding detection per decode request.",
+      "Symptom": "Statically established duplicate CPU work and input-sized allocation during whole-buffer file reads and extension decoding; no measured timing is claimed.",
+      "FixedBehavior": "Set detecting before the first await and skip EOF-triggered creation while detection is active; the active invocation finishes the target when ended.",
+      "Evidence": "Base onEnd calls createDecoder if !decoder, even when onData already started asynchronous creation. TextFileService.read and ExtHostWorkspace.decode use bufferToStream; toStream ends the stream before consumption. WriteableStreamImpl.resume calls flowData then flowEnd even if onData pauses during flowData. For already-ended inputs above the detection threshold, onEnd therefore starts a second detection while the first is awaiting. Both concatenate the input and run jschardet when guessing is enabled. The new !detecting guard prevents this duplicate work. Blame resolves the old call to 789a757de65daf22bc1f884ca49e631312e33ee2, originPath src/vs/base/node/encoding.ts.",
+      "Confidence": 0.94
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "serialization-allocation",
+      "eager-work",
+      "concurrency-burst",
+      "cleanup-lifecycle",
+      "cache-lifecycle"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Open ordinary UTF-8, BOM-marked, UTF-16, or binary files with automatic encoding guessing disabled (the default).",
+        "CriticalPath": "TextFileService.doRead awaits file metadata and initial decoder creation; read/readStream then consume the decoded stream or create the text-buffer factory. Binary rejection still occurs before decoding. Initial detection scans at most 512 bytes and does not import jschardet.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/services/textfile/browser/textFileService.ts:doRead; src/vs/platform/files/common/fileService.ts:doReadFileStream; src/vs/platform/files/common/io.ts:doReadFileIntoStream",
+            "Operation": "Validate metadata and read a file through readFile or open/read/close.",
+            "Cardinality": "One resource read, with metadata validation and provider-dependent sequential reads; disk streamed reads use 256 KiB buffers.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same file-service operations and chunk sizes existed; this diff changes decoder initialization, not filesystem request fan-out.",
+            "CriticalPathEffect": "Metadata and enough initial input must arrive before the decoder can resolve; full input must arrive before a text-buffer factory completes."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/files/common/diskFileSystemProviderClient.ts:readFileStream",
+            "Operation": "Subscribe to provider-side file reading and receive data/end events.",
+            "Cardinality": "One subscription per resource and chunked data events, not a new request per decoded chunk.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same channel subscription and chunk events supplied the file before the PR.",
+            "CriticalPathEffect": "Provides the input needed for decoding; unchanged by the diff."
+          }
+        ],
+        "ScalingInput": "One read operation per requested resource; streamed disk content is emitted in 256 KiB chunks. UTF-8 processing after initial detection remains proportional to file bytes.",
+        "EffectiveConcurrency": "Metadata validation and reading can overlap, except etag validation can precede reading. Initial decoder creation pauses local source event delivery; the new detecting flag suppresses overlapping EOF-triggered creation. Independent files remain independent.",
+        "CacheBehavior": "UTF-8 uses TextDecoder without iconv. Non-UTF-8 decoder modules use the existing process/context-wide AMD promise cache; no per-file cache is added. There is no new retry or negative-cache mechanism.",
+        "MechanismConfidence": "High: traced the default configuration, decoder fast path, file-service callers, stream event ordering, and disk chunk size.",
+        "MagnitudeUncertainty": "No measured latency; provider speed and file sizes vary.",
+        "Verdict": "No introduced regression: default detection remains bounded, the UTF-8 module fast path remains intact, and initial buffered input is concatenated once instead of twice."
+      },
+      {
+        "Scenario": "Open files with automatic guessing enabled and an existing jschardet guess or explicit candidate encodings.",
+        "CriticalPath": "Initial stream decoding waits for the cached or cold jschardet module, bounded sample detection, existing candidate round-trip validation when applicable, and overwriteEncoding. File consumption then proceeds.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem/network",
+            "Location": "src/vs/workbench/services/textfile/common/encoding.ts:guessEncodingByBuffer; src/vs/amdX.ts:importAMDNodeModule and AMDModuleImporter",
+            "Operation": "Load jschardet and, when existing candidate validation or a non-UTF-8 decoder requires it, iconv-lite.",
+            "Cardinality": "At most one cold load per fixed module path per runtime context; subsequent imports reuse the promise. Node loading reads and compiles the script; renderer loading uses a script resource.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "These guessing and candidate-validation loads already occurred. The new fallback is bypassed when an existing guess or explicit supported candidate list takes precedence.",
+            "CriticalPathEffect": "Cold loads precede detection/decoder completion; warm imports do not repeat the resource read."
+          },
+          {
+            "Kind": "filesystem/IPC",
+            "Location": "src/vs/workbench/services/textfile/browser/textFileService.ts:doRead",
+            "Operation": "Obtain file contents through the existing file service.",
+            "Cardinality": "One resource read, with the same provider-dependent chunk events and underlying read count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical resource-read path before the PR.",
+            "CriticalPathEffect": "Supplies the detection sample and eventual full content."
+          }
+        ],
+        "ScalingInput": "Detection sample is at most 64 KiB per file. Existing ambiguous-candidate work scales with the number of matching/configured candidates times sample bytes; no new collection multiplier is added.",
+        "EffectiveConcurrency": "Detection pauses local delivery; module imports share in-flight promises across files. Candidate validation loops sequentially over the configured encodings. EOF no longer creates a competing initialization.",
+        "CacheBehavior": "AMD modules are cached by fixed module path, including in-flight loads; there is no encoding-result cache. Cache misses do not issue one load per candidate or per file when requests overlap.",
+        "MechanismConfidence": "High: the changed branch retains existing guess/candidate precedence and unchanged validation loops; loader caching is explicit.",
+        "MagnitudeUncertainty": "Configured candidate counts and cold module durations vary; no timings were measured.",
+        "Verdict": "No introduced regression: the substantive existing detection paths retain their sample cap and candidate cardinality."
+      },
+      {
+        "Scenario": "Open inconclusive GB18030 text with no explicit candidates, including a character split at the detection sample or EOF.",
+        "CriticalPath": "After jschardet returns no guess, a bounded regex screen gates lossless GB18030 decode/re-encode. A split character can defer initial decoder creation until its remaining bytes or EOF arrive. readStream still ultimately waits for all content to create its text-buffer factory.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem/network",
+            "Location": "src/vs/workbench/services/textfile/common/encoding.ts:decodeLosslessly; src/vs/amdX.ts:importAMDNodeModule",
+            "Operation": "Load iconv-lite before validating an inconclusive GB18030 sample.",
+            "Cardinality": "Zero resource loads when already cached; otherwise one coalesced load per runtime context, even across simultaneous files or split-character retries.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "With no guess and no candidates, detection returned null and normally selected UTF-8 without loading iconv for this validation.",
+            "CriticalPathEffect": "Newly reachable before initial decoding for no-guess samples with a four-byte GB18030 signature."
+          },
+          {
+            "Kind": "filesystem/IPC",
+            "Location": "src/vs/platform/files/common/io.ts:doReadFileIntoStream; src/vs/platform/files/common/diskFileSystemProviderClient.ts:readFileStream",
+            "Operation": "Receive enough existing file-stream data to complete the split character.",
+            "Cardinality": "The same full-file read and chunk subscription; the decoder may await the next chunk but does not issue a separate tail-read request.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Initial decoding could choose the fallback immediately; the same remaining bytes were still read as part of full-file consumption.",
+            "CriticalPathEffect": "Initial decoder resolution can now wait for the missing one to three character bytes or EOF. Full-file consumers already need the remaining stream."
+          }
+        ],
+        "ScalingInput": "At most 64 KiB for guessing/round-trip validation and at most four bytes for tail completion. Ordinary 256 KiB disk chunks already contain bytes beyond the sample boundary; smaller split chunks can require a few bounded retries. Work does not grow with the remainder of a large file beyond normal decoding.",
+        "EffectiveConcurrency": "Only one initial detection is active per stream. Source event delivery pauses during detection, then resumes if more input is needed; imports coalesce globally. The fixed sample is rechecked only while completing one character of at most four bytes, not on every subsequent file chunk.",
+        "CacheBehavior": "The new fallback can first load iconv-lite, but the existing fixed-key promise cache coalesces that load across files and retains no new per-file entries. There is no repeated cold load for each completion attempt.",
+        "MechanismConfidence": "High: traced the regex gate, sample cap, bytesDecoded tail logic, pause/resume state, EOF handling, and module promise cache.",
+        "MagnitudeUncertainty": "Frequency of inconclusive GB18030 files, split sample boundaries, and cold iconv load time is not measured.",
+        "Verdict": "No reportable regression: new validation is necessary for the changed detection behavior and tightly bounded; it introduces neither full-file rescanning nor module-load fan-out or unbounded retention."
+      },
+      {
+        "Scenario": "Decode an already-ended whole-file buffer through TextFileService.read or the extension workspace decoding API.",
+        "CriticalPath": "TextFileService.read first obtains full bytes; extension decode first resolves preferred encoding over IPC. Both then await toDecodeStream and consume the resulting string stream. Already-ended stream event ordering previously triggered two initializations for inputs above the detection threshold.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/services/textfile/browser/textFileService.ts:read and doRead",
+            "Operation": "Read full file contents before wrapping them with bufferToStream.",
+            "Cardinality": "One resource read; providers with unbuffered support can avoid primitive open/read/close overhead.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same full-file read preceded decoding.",
+            "CriticalPathEffect": "Full contents arrive before whole-buffer decoding."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostWorkspace.ts:decode; src/vs/workbench/api/browser/mainThreadWorkspace.ts:$resolveDecoding and $validateDetectedEncoding",
+            "Operation": "Resolve decoding settings, then optionally validate a detected encoding different from the preferred encoding.",
+            "Cardinality": "One settings round trip per decode call and at most one validation round trip after the fix. Newly detected GB18030 may require that optional validation where the old null guess required none; old overlapping initialization could issue duplicate validations for other guesses.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Both IPC endpoints were already on this path; detection changes whether the existing optional validation is needed, while the guard prevents duplicate issuance.",
+            "CriticalPathEffect": "Settings and any necessary validation precede decoder creation and the returned text."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/services/textfile/common/encoding.ts:createDecoder",
+            "Operation": "Concatenate buffered byte chunks before detection and initial decoding.",
+            "Cardinality": "One full-input concatenation per successful initialization, rather than separate detection/decode concatenations and potentially two concurrent initializations.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "createDecoder concatenated the buffer for detection and again for decoding; EOF could start a second createDecoder for already-ended threshold-sized inputs.",
+            "CriticalPathEffect": "Synchronous copying occurs before detection and decoded output."
+          }
+        ],
+        "ScalingInput": "One whole-buffer operation per file/API call; concatenation scales with total input bytes while guessing is capped at 64 KiB. No per-byte or per-chunk IPC request is introduced.",
+        "EffectiveConcurrency": "The new detecting guard reduces two overlapping createDecoder invocations to one. Independent decode calls remain concurrent, and module load promises still coalesce across them.",
+        "CacheBehavior": "No decoded-content cache. Existing AMD promise cache eliminates repeated module I/O, but does not eliminate repeated CPU detection; the new guard removes that repeated work.",
+        "MechanismConfidence": "High: bufferToStream/toStream pre-end the source; WriteableStreamImpl.resume delivers flowEnd after flowData even when paused, establishing duplicate base initialization. The added detecting guard suppresses it.",
+        "MagnitudeUncertainty": "No measured CPU or allocation savings; input sizes and API frequency vary.",
+        "Verdict": "No introduced regression. A concrete removed repeated-work mechanism was recorded with report_regression_fix, using base blame provenance."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over the full two-file inventory and all diff pages. Traced encoding callers, candidate precedence, sample/tail bounds, stream lifecycle, filesystem and IPC paths, and shared module caching. No high-confidence diff-introduced performance findings qualified. Recorded one concrete duplicate-initialization performance fix with introducing-commit provenance. Static review only; the supporting guide tool response was truncated, while the learned mechanisms and loaded skill evidence standard were available."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-25T14:58:39.402615869Z",
+    "CompletedAt": "2026-12-25T15:02:37.020644367Z",
+    "WallClockMilliseconds": 237618,
+    "ModelCalls": 13,
+    "InputTokens": 534335,
+    "OutputTokens": 8143,
+    "TotalTokens": 542478,
+    "ReasoningTokens": 3161,
+    "CacheReadTokens": 473249,
+    "CacheWriteTokens": 61047,
+    "APIDurationMilliseconds": 164955,
+    "ToolCalls": 42,
+    "NanoAIUnits": 28145040000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 473249,
+      "cache_write": 61047,
+      "input": 39,
+      "output": 8143
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
