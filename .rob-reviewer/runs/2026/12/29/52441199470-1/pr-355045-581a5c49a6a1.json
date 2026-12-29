@@ -1,0 +1,220 @@
+{
+  "PullRequest": {
+    "Number": 355045,
+    "Title": "diagnostics: handle processes exiting during Linux CPU sampling",
+    "Body": "Fixes [#186500](https://github.com/microsoft/vscode/issues/186500).\n\nA process can exit between the existence check and the read of `/proc/\u003cpid\u003e/stat` in either CPU sample. The failed `cat` leaves the arithmetic operands empty. Even when the script exits successfully, `listProcesses` rejects the entire result because the helper wrote to stderr.\n\nRead the stat file directly in Bash and check the result before using the CPU fields. If the process disappears, emit zero for its slot so subsequent PIDs retain their own measurements. A read failure for a file that still exists remains an error. Skip the parenthesized process name before splitting the fields so spaces in the name do not shift the counters.\n\nThis change is limited to `cpuUsage.sh`, which runs even when system `ps` is available. It does not change fallback process enumeration in `ps.sh` or replace the process-list implementation.\n\n[Reproduction, evidence and verification criteria](https://github.com/microsoft/vscode/issues/186500#issuecomment-8164860718)\n",
+    "URL": "https://github.com/microsoft/vscode/pull/355045",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "de0d409b58ff278be6d95479923e726a9fd3ada8",
+    "HeadRef": "fix/linux-cpu-usage-exit-186500",
+    "HeadSHA": "581a5c49a6a175b99a74fe4ba041fbd6eb47d4e5",
+    "CreatedAt": "2026-12-28T22:09:11Z",
+    "UpdatedAt": "2026-12-29T01:18:30Z",
+    "MergedAt": null,
+    "Labels": [
+      "linux",
+      "workbench-diagnostics"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/base/node/cpuUsage.sh",
+      "FixedSide": "RIGHT",
+      "FixedLine": 16,
+      "BasePath": "src/vs/base/node/cpuUsage.sh",
+      "BaseLine": 26,
+      "IntroducingPath": "src/vs/base/node/cpuUsage.sh",
+      "IntroducingCommit": "2040792965d90825a47aa1986cff8eb14a34b28e",
+      "MechanismFamily": "boundary-fanout",
+      "PerformanceCategory": "subprocess",
+      "Mechanism": "Two serial per-PID external cat invocations per process-tree sample added subprocess startup/wait overhead proportional to the sampled subtree, repeated for each diagnostics, Process Explorer, or terminal-monitor refresh.",
+      "Symptom": "Process-tree consumers waited for 2N unnecessary serial cat process launches in addition to the one-second sampling pause; recurring monitoring also paid their process creation CPU cost. The launch count and critical-path placement are statically established; no elapsed-time measurements are available.",
+      "FixedBehavior": "Reads each /proc/\u003cpid\u003e/stat directly using Bash rather than launching cat for each sample. Removes 2N external cat launches for N PIDs surviving both samples, retaining the existing one-second sampling interval and O(N) proc reads. Also skips the second read when the first sample could not read the PID.",
+      "Evidence": "The deleted base line 26 invokes `cat /proc/$PID/stat` inside the first PID loop, with another cat in the second sampling loop. For N PIDs surviving both samples this launches and waits for 2N cat subprocesses sequentially. ps.ts:163-200 invokes this helper once with the complete root process tree and waits for it before resolving listProcesses. Process Explorer update():504-511 waits for resolveProcesses and reschedules after a 1000 ms delay; ChildProcessMonitor._refreshActive():99 also invokes listProcesses on debounced/throttled terminal activity. Added cpuUsage.sh:16 uses Bash's optimized `$(\u003c\"$file\")` file-read form instead; both loops call that same helper (39 and 54). Blame identifies commit 2040792965d90825a47aa1986cff8eb14a34b28e as introducing the first per-PID cat line.",
+      "Confidence": 0.98
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "repeated-work",
+      "serialization-allocation",
+      "concurrency-burst",
+      "cache-lifecycle"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Linux desktop Process Explorer initial load and periodic refresh",
+        "CriticalPath": "ProcessExplorerControl.update awaits resolveProcesses before updating the tree and scheduling the next refresh after a 1000 ms delay. ProcessMainService.resolveProcesses first awaits main diagnostics, then local listProcesses, then remote diagnostics. Local listProcesses awaits process enumeration and the two CPU samples separated by the unchanged one-second sleep.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/base/node/ps.ts:203-242 and src/vs/base/node/cpuUsage.sh:31-49",
+            "Operation": "Locate ps, enumerate processes with ps or ps.sh, launch one CPU-sampling helper; that helper runs grep once, sed twice, and sleep once.",
+            "Cardinality": "One which-ps request, one enumeration request, and one CPU-helper request per local refresh. Fixed sampling utilities do not scale with subtree PID count.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same caller requests, utility invocations, fallback selection, and one-second sleep.",
+            "CriticalPathEffect": "Enumeration and helper completion gate the local result; the existing one-second sleep remains on this path."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/base/node/cpuUsage.sh:3-16,38-54",
+            "Operation": "Read aggregate CPU statistics and each sampled /proc/\u003cpid\u003e/stat record.",
+            "Cardinality": "Three /proc/stat scans and up to 2N attempted per-PID stat reads for N stable processes. Second-sample reads are skipped for first-sample failures; existence checks now occur only following failed/empty reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same three aggregate scans and up to 2N per-PID file reads, plus a file-existence check and an external cat launch for each existing PID in each sample. The diff removes those per-PID cat launches.",
+            "CriticalPathEffect": "Serial sample reads contribute to helper completion latency."
+          }
+        ],
+        "ScalingInput": "N unique PIDs in the enumerated main-process subtree, potentially including many terminal/build descendants; only these PIDs reach cpuUsage.sh, although ps enumerates the host process list.",
+        "EffectiveConcurrency": "One bulk cpuUsage.sh invocation per local process-tree request, not one invocation per PID. PID reads are serial in each sampling loop. The normal explorer update loop schedules its next request after completion; unrelated callers are not globally limited.",
+        "CacheBehavior": "Process enumeration and CPU samples are fresh on every request; no positive or negative cross-request process cache. A failed first sample now suppresses that PID's second read within the same invocation. Warm filesystem state does not eliminate the calls or the sampling sleep.",
+        "MechanismConfidence": "High: the sole changed script, its complete caller, and the explorer completion/rescheduling path were inspected. The diff reduces process-launch fan-out without increasing sample frequency.",
+        "MagnitudeUncertainty": "No measured refresh timings or process-count distribution; the existing one-second sampling pause may dominate small trees.",
+        "Verdict": "No introduced performance regression. The removed 2N cat launches are recorded separately as a regression fix with blame provenance."
+      },
+      {
+        "Scenario": "Remote process information for desktop and browser Process Explorer",
+        "CriticalPath": "Desktop resolveProcesses waits for local sampling before requesting remote diagnostics. DiagnosticsMainService sends requests to remote windows and awaits their replies, with an existing five-second timeout. The renderer forwards getDiagnosticInfo through the remote channel; RemoteAgentEnvironmentChannel awaits listProcesses when includeProcesses is true. Browser Process Explorer requests the remote diagnostic result directly before updating its tree.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/diagnostics/electron-main/diagnosticsMainService.ts:44-79; src/vs/workbench/contrib/remote/electron-browser/remote.contribution.ts:48-76; src/vs/workbench/services/remote/common/remoteAgentEnvironmentChannel.ts:99-100",
+            "Operation": "Send diagnostic requests through the renderer and remote channel, and return a serialized process tree.",
+            "Cardinality": "Desktop: one IPC request/reply and one remote channel request/reply per remote window. Browser: one remote channel exchange per refresh. Process-tree payload size scales with N_r.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical window fan-out, channel exchanges, payload structure, timeout, and placement after local sampling.",
+            "CriticalPathEffect": "Remote completion gates the combined explorer result, subject to the existing desktop timeout."
+          },
+          {
+            "Kind": "subprocess/filesystem",
+            "Location": "src/vs/server/node/remoteAgentEnvironmentImpl.ts:63-84; src/vs/base/node/ps.ts:163-242; src/vs/base/node/cpuUsage.sh:13-65",
+            "Operation": "Enumerate the remote process tree and sample CPU usage from remote procfs.",
+            "Cardinality": "One enumeration and one CPU-helper invocation per includeProcesses request; up to 2N_r per-PID reads plus the fixed aggregate CPU reads and utility launches.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same per-window sampling requests and procfs reads, with up to 2N_r additional serial cat subprocesses that this diff removes.",
+            "CriticalPathEffect": "Server diagnostic reply awaits the full sample, including the unchanged one-second sleep."
+          }
+        ],
+        "ScalingInput": "R remote windows for desktop requests, with a subtree of N_r PIDs per server request; windows sharing an authority can independently request the same server tree.",
+        "EffectiveConcurrency": "Desktop remote requests fan out concurrently per remote window, not per unique authority; no authority grouping is present. Each server request launches one bulk sampler whose PID loops are serial. Browser explorer issues one remote request per update. All scheduling is unchanged.",
+        "CacheBehavior": "The diagnostic client directly calls the channel; process results and in-flight requests are not cached or coalesced. Warm connections avoid reconnection overhead but still perform fresh enumeration and sampling. First-sample PID failures suppress only their second read in the current helper.",
+        "MechanismConfidence": "High: renderer forwarding, direct channel invocation, server handler, and per-window Promise.all fan-out were inspected.",
+        "MagnitudeUncertainty": "Remote latency, number of windows per authority, and subtree sizes are deployment-dependent; none of their scheduling mechanisms are changed.",
+        "Verdict": "No introduced network, IPC, serialization, or concurrency regression; the same remote sampling requests now avoid per-PID cat launches."
+      },
+      {
+        "Scenario": "Linux system-status and performance/issue diagnostics, including workspace metadata",
+        "CriticalPath": "DiagnosticsService.getDiagnostics awaits local listProcesses before formatting the process list and collecting any local workspace metadata. getPerformanceInfo awaits local sampling and workspace statistics in parallel. ProcessMainService.getPerformanceInfo first gathers main/remote diagnostics, then invokes DiagnosticsService.getPerformanceInfo. Remote diagnostic handlers await both requested process samples and workspace metadata.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess/filesystem",
+            "Location": "src/vs/platform/diagnostics/node/diagnosticsService.ts:295-296,363-365; src/vs/base/node/ps.ts:163-242; src/vs/base/node/cpuUsage.sh",
+            "Operation": "Enumerate processes and gather two CPU samples for each requested process subtree.",
+            "Cardinality": "One bulk helper per listProcesses call; up to 2N per-PID reads, three aggregate CPU-stat scans, and fixed helper utilities. Remote sampling is conditional on includeProcesses.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same sample requests and waits, but each stable PID required two additional cat subprocesses.",
+            "CriticalPathEffect": "Required before emitting the requested process information; one-second sampling interval is unchanged."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/diagnostics/node/diagnosticsService.ts:36-201,217-224,486-519; src/vs/server/node/remoteAgentEnvironmentImpl.ts:65-84",
+            "Operation": "Read workspace directories and .vscode/launch.json for requested workspace statistics.",
+            "Cardinality": "One scan per uncached folder/filter/boundedness key, coalesced by its stored promise; directory reads scale with visited directories and stop as the default file cap is reached. Warm cached calls do not rescan.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical workspace scan invocation, cache keys, file cap, and critical-path placement. The shell diff does not reach or alter metadata collection.",
+            "CriticalPathEffect": "Status formatting may await metadata after process sampling; performance diagnostics await both branches; remote replies await requested metadata."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/process/electron-main/processMainService.ts:65-85; src/vs/platform/diagnostics/electron-main/diagnosticsMainService.ts:44-79",
+            "Operation": "Gather main-window information and requested remote diagnostics.",
+            "Cardinality": "Remote exchanges scale with remote windows, not sampled PIDs; process and metadata inclusion depend on the caller's unchanged options.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same exchanges, inclusion options, serialization shapes, and ordering.",
+            "CriticalPathEffect": "Requested remote results are awaited before formatting combined diagnostics."
+          }
+        ],
+        "ScalingInput": "One N-PID local subtree and any requested remote subtrees, plus workspace folders and directory entries. Default workspace scans count at most 20,000 files per folder; explicit unbounded requests remove that cap.",
+        "EffectiveConcurrency": "Local performance-info sampling runs alongside metadata collection. Workspace folders are requested concurrently, while directory traversal within each collectWorkspaceStats scan is sequential. Remote windows fan out concurrently; each CPU helper samples its PIDs serially. None of these concurrency choices changes.",
+        "CacheBehavior": "CPU samples are never cached. Workspace statistics reuse an in-flight/result promise keyed by folder, exclusion filter, and bounded/unbounded mode; skipCache deletes that key and rescans. Warm metadata requests normally avoid directory reads, while CPU sampling still runs. This cache is unchanged.",
+        "MechanismConfidence": "High: diagnostics entry points, metadata collection/cache implementation, and remote handler were inspected; this diff changes only per-PID reads within the existing sampler.",
+        "MagnitudeUncertainty": "No timing measurements; workspace scan cost and remote latency can dominate sampling improvements. Existing workspace-cache lifecycle is outside this diff.",
+        "Verdict": "No introduced regression. The diff neither adds metadata work nor defeats caching or moves boundaries earlier."
+      },
+      {
+        "Scenario": "Integrated-terminal child-process monitoring, including processes exiting during CPU sampling and systems without ps",
+        "CriticalPath": "Terminal input/output schedules ChildProcessMonitor._refreshActive, which awaits listProcesses before updating hasChildProcesses. Terminal input/output delivery itself does not await this background refresh. The normal ps path and Linux ps.sh fallback both invoke the changed CPU helper after enumeration.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess/filesystem",
+            "Location": "src/vs/platform/terminal/node/terminalProcess.ts:328-349,502; src/vs/platform/terminal/node/childProcessMonitor.ts:49-106; src/vs/base/node/ps.ts:163-242",
+            "Operation": "Perform background process enumeration and CPU sampling after terminal activity.",
+            "Cardinality": "One listProcesses request per effective scheduled refresh per terminal, with one CPU helper for its complete subtree and up to 2N_t per-PID reads. Stable PIDs previously caused 2N_t cat launches per refresh; the new helper launches none.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same activity triggers, debounce/throttle delays, independent-monitor concurrency, procfs sample count, and one-second sampling pause. The diff removes cat subprocesses and suppresses expected disappearance errors.",
+            "CriticalPathEffect": "Refresh completion gates child-process metadata only, not terminal input or output delivery; existing sampling can overlap across terminals."
+          },
+          {
+            "Kind": "subprocess/filesystem",
+            "Location": "src/vs/base/node/ps.ts:203-219; src/vs/base/node/ps.sh:1-39",
+            "Operation": "Fallback process enumeration when which ps fails: scan /proc and read process metadata using existing utilities.",
+            "Cardinality": "One fallback invocation per affected refresh, scanning host PIDs and invoking existing awk, xargs, sed, and tr operations for eligible processes. This host-wide fan-out is separate from the N_t-PID CPU sampler.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Exactly the same fallback implementation and placement. Its existing host-wide subprocess fan-out is not changed by this PR.",
+            "CriticalPathEffect": "Fallback enumeration must finish before CPU sampling and child-process metadata completion."
+          }
+        ],
+        "ScalingInput": "T active terminals with N_t PIDs in each terminal subtree, multiplied by activity-triggered refreshes after existing debounce/throttle behavior. Fallback enumeration scans all numeric host /proc directories before sampling the selected subtree.",
+        "EffectiveConcurrency": "Input is debounced by 1000 ms; output refresh scheduling is throttled by 5000 ms and feeds the same active scheduler. Each terminal owns a monitor; there is no global sampling limiter or explicit in-flight join. Independent monitors can overlap as before. Each sampler's PID loops remain serial.",
+        "CacheBehavior": "No cross-refresh process cache. Within a sample, first-read failures leave a missing slot and skip its second read; processes disappearing during the second read yield zero. No new retry loop, retained PID cache, or negative-cache growth is introduced.",
+        "MechanismConfidence": "High: terminal event wiring, monitor scheduling, both enumeration branches, and both changed sampling loops were inspected.",
+        "MagnitudeUncertainty": "Active terminal count, command subtree sizes, process-exit frequency, and ps availability vary. No dynamic measurements were taken; the existing one-second wait and fallback overhead may dominate.",
+        "Verdict": "No introduced performance regression. Error handling does not add retries; failed first reads can reduce second-sample work, and normal samples remove linear subprocess fan-out."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over the complete one-file inventory and both diff hunks against de0d409b58ff278be6d95479923e726a9fd3ada8. No high-confidence introduced performance regressions found. Recorded one statically established subprocess-fanout fix with introducing-commit provenance. Reviewed local/remote explorer, diagnostics, terminal-monitor scheduling, disappearing-PID behavior, and fallback enumeration; no code was executed or modified."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-29T03:33:36.881625549Z",
+    "CompletedAt": "2026-12-29T03:36:11.150441072Z",
+    "WallClockMilliseconds": 154268,
+    "ModelCalls": 10,
+    "InputTokens": 296188,
+    "OutputTokens": 6060,
+    "TotalTokens": 302248,
+    "ReasoningTokens": 1443,
+    "CacheReadTokens": 247671,
+    "CacheWriteTokens": 48487,
+    "APIDurationMilliseconds": 127162,
+    "ToolCalls": 31,
+    "NanoAIUnits": 20664460000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 247671,
+      "cache_write": 48487,
+      "input": 30,
+      "output": 6060
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
