@@ -1,0 +1,343 @@
+{
+  "PullRequest": {
+    "Number": 329331,
+    "Title": "agentHost: Claude per-session provider selection",
+    "Body": "Closes #329656\n\n### What\n\nLets each **Claude** agent-host session pick a model whose **provider** decides its transport, instead of the whole host being pinned to one transport:\n\n- `anthropic`-provider models route to the **native Anthropic SDK**.\n- `copilot` (and any unknown) provider routes to the **Copilot-CAPI proxy**.\n\nThis mirrors how the Codex provider already behaves, and is always-on (no experimental flag).\n\n### How\n\n- **Provider-qualified model ids** — a small codec (`claudeModelSelection.ts`) encodes/decodes `@provider=anthropic:…` / `@provider=copilot:…`. Bare/legacy ids (no explicit provider) resume on the host default transport, so already-persisted sessions need no migration.\n- **Merged catalog** — the model list is fetched from both the native and proxy sources, each self-gated on its own credential/native-setup, and re-stamped with `provider: 'anthropic' | 'copilot'`. The picker groups the rows by vendor (\"Anthropic\" / \"Copilot\").\n- **Per-session transport resolution** — `resolveClaudeSessionTransport({ model, defaultMode })` maps the selected model's provider to a transport at materialize time.\n- **Live switching** — selecting a model on the *other* transport defers via a pending-switch flag and re-materializes the session's subprocess on the next send, so the rebuilt process is routed to the newly-selected provider. Same-transport model changes still hot-swap in place.\n\n### Notes / intended behavioral consequences\n\n- **Merged/qualified catalog is now the default.** A Copilot-only user sees a single \"Copilot\" group; a dual-credential user sees both. Routing is unchanged (vendor stays `agent-host-claude`).\n- **Copilot sign-in becomes lazy** — the Copilot resource is advertised `required: false`; sign-in defers to first send of a Copilot-routed model (matches Codex).\n\n### Testing\n\n- Unit: `claudeModelSelection.test.ts`, `claudeAgent.test.ts` (codec, merged-catalog refresh, per-session transport resolution, live cross-transport switch, signed-out native bootstrap).\n- Agent-host e2e suite (`test/node/e2e/`) with `modelProviders: ['copilot', 'anthropic']`.\n- `npm run typecheck-client`.\n- Live smoke against a dual-credential build (picker grouping + lazy Copilot sign-in + native↔Copilot switch).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+    "URL": "https://github.com/microsoft/vscode/pull/329331",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "TylerLeonhardt",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "b6b77233e99479dfe6834fdb38313d8ed646fbc2",
+    "HeadRef": "claude-per-session-provider",
+    "HeadSHA": "3498168925f858c68e5f26b029ee0ff92b179476",
+    "CreatedAt": "2026-08-06T06:26:57Z",
+    "UpdatedAt": "2026-09-21T23:27:58Z",
+    "MergedAt": "2026-08-07T08:29:21Z",
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-9E566FFCA7DF",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "Side": "RIGHT",
+      "Line": 687,
+      "Severity": "medium",
+      "Confidence": 0.97,
+      "ConfidenceRationale": "Both fetch implementations and the sole downstream publication are traced. Native enumeration can download/load the SDK and initialize a subprocess; proxy enumeration awaits endpoint discovery and GET /models. The precise delay depends on network and SDK-cache state, but the new cross-provider wait is explicit.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "boundary-fanout",
+      "PerformanceResource": "Network requests, SDK download/extraction, subprocess initialization, and time blocked awaiting their completion.",
+      "PerformanceScaling": "Each refresh joins at most two provider operations, independent of model count. Availability latency becomes max(proxy fetch, native enumeration); cold SDK caches or a slow provider increase the delay for both groups. Periodic callers coalesce, but coalescing does not remove this dependency.",
+      "PerformanceOutcome": "Increased time until a usable model appears in the picker, including network timeout or cold SDK installation delays from the other provider.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "The refresh fetched and published only the active host transport's catalog. Proxy users did not wait for native SDK enumeration, and native users did not wait for Copilot catalog requests.",
+      "ChangedBehavior": "Catalog availability now depends on the slower of two independent provider fetches, rather than only the transport the user is using.",
+      "CausalDiffEvidence": "The new Promise.allSettled at claudeAgent.ts:687-690 waits for both _fetchProxyModels and _fetchNativeModels before the sole catalog publication at line 719. Previously _refreshModels awaited only the host's selected transport. authenticate still clears the published catalog before starting the refresh (line 641).",
+      "Title": "Publish ready models without waiting for the other provider",
+      "Impact": "With both credentials present, opening the Claude model picker after startup or token rotation can leave all models unavailable while an unrelated provider is slow. Locally available native models wait for slow Copilot discovery/network requests; ready Copilot models wait for native SDK download or subprocess initialization.",
+      "Evidence": "_fetchNativeModels (claudeAgent.ts:730-749) awaits sdkService.query and supportedModels; ClaudeAgentSdkService._loadSdk (claudeAgentSdkService.ts:274-277) can await loadSdkRoot, which downloads and extracts an uncached SDK. _fetchProxyModels (claudeAgent.ts:760-767) awaits CopilotApiService.models, whose cold path performs endpoint discovery before GET /models (copilotApiService.ts:608-625, 925-950, 989-996). Neither provider's successful result reaches _models until both settle. AgentHostLanguageModelProvider reads only the published root-state catalog and has no independent fetch.",
+      "Recommendation": "Publish a merged catalog as each source succeeds instead of waiting for both. Track the two outcomes within the refresh, preserve the token stale-write guard, and retain the existing all-attempted-sources-failed behavior."
+    },
+    {
+      "ID": "PERF-E34777FB79CC",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "Side": "RIGHT",
+      "Line": 1215,
+      "Severity": "medium",
+      "Confidence": 0.95,
+      "ConfidenceRationale": "_sendMessage directly reaches _resumeSession when no in-memory session exists, and getSessionInfo unconditionally calls _getSdk. The SDK loader can download an uncached version with CancellationToken.None. The changed ordering and unnecessary download are explicit; frequency depends on signed-out restores and SDK-cache misses.",
+      "PerformanceCategory": "latency",
+      "MechanismFamily": "eager-work",
+      "PerformanceResource": "SDK archive network transfer, filesystem extraction, module loading, and transcript lookup.",
+      "PerformanceScaling": "The expensive download occurs on a missing SDK package/version/target cache entry, not per model or history item. Concurrent downloads share the downloader's in-flight promise; warm SDK caches avoid the transfer but still perform session lookup before the auth gate.",
+      "PerformanceOutcome": "Authentication-required feedback is delayed by SDK download, extraction, import, and session lookup; unsuccessful authenticated-use attempts can incur unnecessary network and disk I/O.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "A signed-out proxy resume threw AHP_AUTH_REQUIRED before loading the SDK or consulting its transcript store, so it could not trigger a cold SDK download.",
+      "ChangedBehavior": "A cold resume now loads the Claude SDK before determining that the selected Copilot transport has no authenticated proxy handle.",
+      "CausalDiffEvidence": "_resumeSession previously called _ensureAuthenticated before _sdkService.getSessionInfo. The diff removes that early gate and adds the replacement at line 1215, after getSessionInfo and the overlay read.",
+      "Title": "Check resumed-session authentication before loading the SDK",
+      "Impact": "Sending to an unloaded Copilot session while signed out can download and unpack a new SDK version before reporting that authentication is required. This delays authentication feedback and consumes network/disk resources even if the user does not sign in.",
+      "Evidence": "claudeAgent.ts:2121-2130 routes an unloaded session to _resumeSession. That method awaits getSessionInfo at line 1193 before the new auth gate at 1215. claudeAgentSdkService.ts:179-181 loads the SDK for getSessionInfo; _loadSdk at 274-277 awaits loadSdkRoot. AgentSdkDownloader downloads and extracts a missing package before returning (agentSdkDownloader.ts:357-374, 421-429). _ensureAuthenticated then throws AHP_AUTH_REQUIRED for a Copilot selection without a proxy handle. Only the overlay's model is needed to choose the transport, not SDK session information.",
+      "Recommendation": "Read the metadata overlay first, resolve and validate its model's transport, then call getSessionInfo. This preserves per-session native routing without loading the SDK for an unauthenticated Copilot resume."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "boundary-fanout",
+      "eager-work",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "cleanup-lifecycle",
+      "serialization-allocation",
+      "concurrency-burst",
+      "repeated-work"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Bootstrap, refresh, and display the Claude model catalog with zero, one, or both credentials",
+        "CriticalPath": "The picker consumes only the published root-state catalog. With both sources eligible, publication now waits for both fetches to settle. Authentication clears the previous catalog, making this dependency directly visible during initial sign-in and token rotation. Periodic refresh otherwise retains the old catalog while fetching.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_refreshModels; claudeTransportMode.ts:detectExistingClaudeSetup",
+            "Operation": "Read and parse ~/.claude/settings.json to determine native eligibility.",
+            "Cardinality": "One synchronous settings-file probe per refresh when neither recognized credential is present in process.env.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Native refreshes performed this probe; proxy refreshes did not perform the native-source eligibility probe.",
+            "CriticalPathEffect": "Runs before either provider fetch is issued."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_fetchProxyModels; node/shared/copilotApiService.ts:models and _getEntryForToken",
+            "Operation": "Discover Copilot endpoints and retrieve the model catalog.",
+            "Cardinality": "One GET /models per eligible proxy fetch, preceded by at most one shared endpoint-discovery request on a cold/expired per-token context.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Only proxy-mode refreshes requested this catalog; native-mode catalog availability did not wait for these requests.",
+            "CriticalPathEffect": "Now blocks publication of native results as well as proxy results."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSdkService.ts:_loadSdk; node/agentSdkDownloader.ts:loadSdkRoot and _download",
+            "Operation": "Download the SDK archive, extract it, and import the SDK module for native enumeration.",
+            "Cardinality": "One shared SDK installation on a package/version/target cache miss; none with a local SDK.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Proxy-only catalog refresh did not load or download the Claude SDK.",
+            "CriticalPathEffect": "Now delays proxy catalog publication when native credentials are also present."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_fetchNativeModels",
+            "Operation": "Initialize the SDK query, enumerate native models, and close the temporary subprocess.",
+            "Cardinality": "One temporary native query and supportedModels control request per native-eligible refresh, not per model.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Only native-mode catalog refreshes performed this work.",
+            "CriticalPathEffect": "Must complete before either catalog group is published; query.close and abort run in finally."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/agentSideEffects.ts:_publishAgentInfos; src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostLanguageModelProvider.ts:provideLanguageModelChatInfo",
+            "Operation": "Project models into root state and render provider-grouped picker metadata.",
+            "Cardinality": "One merged publication per completed refresh; unchanged root-agent payloads are suppressed by equality comparison.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same root-state path carried a single-source catalog. New IDs and group metadata add bounded per-row data without additional per-row service calls.",
+            "CriticalPathEffect": "Makes models available to the frontend picker after backend publication."
+          }
+        ],
+        "ScalingInput": "At most two source operations per refresh, independent of catalog row count. Projection, qualification, and publication scale linearly with the combined model count. Availability latency is the slower eligible source's duration.",
+        "EffectiveConcurrency": "Two provider fetches run in parallel per refresh. Ordinary refreshModels callers share the in-flight refresh; constructor bootstrap and authentication can supersede and overlap refreshes. SDK downloads coalesce by package/version/target, but native enumeration queries themselves are not cached. The periodic scheduler refreshes active providers at a 30-minute cadence, not per model or every turn.",
+        "CacheBehavior": "No credential means the corresponding source resolves empty without network/subprocess work. Proxy endpoint discovery is shared per token with a 30-minute TTL and five-minute refresh buffer; GET /models still occurs per fetch. A cold SDK can download and extract; warm disk/module caches avoid that transfer but enumeration still opens a query. Download failures have a negative-cache latch. An all-attempted-sources failure retains the previous catalog.",
+        "MechanismConfidence": "High: both source implementations, the allSettled barrier, catalog clearing, and the sole downstream publication path were traced.",
+        "MagnitudeUncertainty": "Network conditions, native initialization time, and cold-cache prevalence are unmeasured. No benchmark durations are asserted.",
+        "Verdict": "Reported the new cross-provider publication barrier. Other added catalog projection work is linear and bounded, with no independent high-confidence regression."
+      },
+      {
+        "Scenario": "Sign in or rotate a token while the default session transport may remain native",
+        "CriticalPath": "authenticate now acquires a proxy handle for either default transport, commits the token/handle together, and schedules catalog refresh without awaiting it. Model-less default transport resolution subsequently reads live handle availability.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeProxyService.ts:start; node/shared/loopbackProxyServer.ts:acquire and _ensureRuntime",
+            "Operation": "Bind or acquire the local HTTP proxy and release the superseded handle.",
+            "Cardinality": "One loopback listen on first successful acquisition; subsequent acquisitions reuse the runtime.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Explicit native mode recorded the token without starting the proxy. Proxy mode already used the same shared-server lifecycle.",
+            "CriticalPathEffect": "authenticate awaits binding, but not catalog enumeration or an LLM request."
+          }
+        ],
+        "ScalingInput": "One shared loopback server per proxy service, not per session or model. Handle replacement follows actual token changes.",
+        "EffectiveConcurrency": "LoopbackProxyServer shares one in-flight server bind and one runtime. Handle swaps acquire before releasing. An unchanged token with an existing handle short-circuits. Catalog refresh concurrency is accounted for in the catalog scenario.",
+        "CacheBehavior": "A live handle is reused; unchanged successful credentials do not trigger another start. Failed starts leave credentials retryable and replacement failures dispose the stale handle. Server binding is coalesced.",
+        "MechanismConfidence": "High: reference counting, shared bind promise, unchanged-token guard, and asynchronous refresh scheduling are explicit.",
+        "MagnitudeUncertainty": "Local bind duration and frequency of concurrent credential events are unmeasured.",
+        "Verdict": "No independent reportable regression. The newly acquired shared proxy supports the feature and does not create per-session servers or an established concurrency burst."
+      },
+      {
+        "Scenario": "Create or resume an authenticated session, including inherited peer chats and forks",
+        "CriticalPath": "Creation remains provisional; first send resolves transport, prepares tool/plugin options, starts the SDK, and persists required metadata before queuing the prompt. Cold resume reads SDK session information and the overlay before materializing. Forks read/copy the source transcript before their eventual lazy startup.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_defaultTransportMode and _ensureAuthenticated",
+            "Operation": "Probe the user's Claude settings while calculating the fallback transport.",
+            "Cardinality": "A bounded probe during transport resolution when signed-out usability is enabled and no environment credential short-circuits detection; create and materialize can each resolve once.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The fallback mode was cached and recomputed at construction/configuration/authentication transitions, rather than at session resolution.",
+            "CriticalPathEffect": "Synchronous before materialization; provider-qualified selections still evaluate the default argument."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_resumeSession, _forkSession, and _forkChat",
+            "Operation": "Read SDK session records/transcripts and create a forked transcript.",
+            "Cardinality": "One SDK session-information lookup on cold resume; one source-history read and fork operation per requested fork.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Authenticated resume/fork paths performed the same operations. Model inheritance changes only which existing model value is selected.",
+            "CriticalPathEffect": "Required before rebuilding a resumed/forked chat."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSessionMetadataStore.ts:read and write",
+            "Operation": "Read and persist model, permission, transport, agent, and directory metadata.",
+            "Cardinality": "One overlay database reference per read/write; up to six parallel metadata reads and a bounded set of metadata writes.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same overlay reads/writes existed; provider-qualified IDs increase string size by a bounded amount.",
+            "CriticalPathEffect": "Overlay reads supply the selected provider for resume; materialization metadata writes precede successful startup completion."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotGitProject.ts:resolveGitProject; node/agentHostGitService.ts:getRepositoryRoot",
+            "Operation": "Invoke git through the shared Git service to resolve project identity.",
+            "Cardinality": "Repository-root discovery per uncached working-directory key, followed by existing primary-worktree resolution.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same project resolution and successful-root cache on the touched resume/parent/fork paths.",
+            "CriticalPathEffect": "Project resolution is awaited when no live project value is available."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:materialize; claudeAgentSdkService.ts:startup",
+            "Operation": "Prepare MCP wiring and launch the selected transport's SDK subprocess.",
+            "Cardinality": "One SDK startup per first materialization; a cold package installation is shared across concurrent chats.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same lazy startup existed, using the host-global transport rather than the session model's provider.",
+            "CriticalPathEffect": "The first prompt waits for SDK startup and required metadata persistence."
+          }
+        ],
+        "ScalingInput": "One materialization per live chat; transcript work scales with source history for forks/resume. Tool/plugin preparation scales with registered tools/plugins. Directory handling scales with the session's roots, not all workspace sessions.",
+        "EffectiveConcurrency": "Default-chat sends and model changes serialize by session key; peer chats serialize by chat key. Different chats can progress concurrently. SDK downloads share an in-flight installation. Git repository-root lookups serialize and cache by working-directory key. Overlay reads issue six metadata reads together.",
+        "CacheBehavior": "Live sessions reuse their pipeline. SDK disk/module caches avoid repeated installation. Parent model inheritance now prefers in-memory provisional state; it adds no extra overlay lookup. Git repository-root successes are cached; missing repositories can be retried as before.",
+        "MechanismConfidence": "High for ownership, sequencing, and boundary placement. No additional collection-multiplied operation was established.",
+        "MagnitudeUncertainty": "History size, tool/plugin counts, home-filesystem latency, and concurrent chat counts vary. The extra settings probe is bounded at transport-resolution points rather than ordinary warm sends.",
+        "Verdict": "No independent high-confidence regression on authenticated materialization/fork paths. Existing transcript, Git, and database work is not newly multiplied by model-provider metadata."
+      },
+      {
+        "Scenario": "Send to an unloaded Copilot session while signed out and the current SDK version is not cached",
+        "CriticalPath": "_sendMessage enters _resumeSession, which now awaits SDK getSessionInfo and the overlay before throwing authentication-required. Thus SDK download/extraction/import can finish before authentication feedback.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_resumeSession; claudeAgentSdkService.ts:getSessionInfo and _loadSdk",
+            "Operation": "Load the SDK via loadSdkRoot with CancellationToken.None before checking the resumed model's transport credentials.",
+            "Cardinality": "One shared SDK archive request on a cold cache; zero archive requests when local.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "_ensureAuthenticated ran at entry to _resumeSession and rejected signed-out proxy resumes before any SDK loading.",
+            "CriticalPathEffect": "Newly precedes the missing-Copilot-authentication check and delays authentication-required feedback."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentSdkDownloader.ts:_download; claudeAgentSdkService.ts:getSessionInfo",
+            "Operation": "Write/extract the SDK archive, import it, and consult SDK session information.",
+            "Cardinality": "One extraction/import and session-information lookup per uncached SDK load/resume.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "None of this work occurred for a resume rejected by the early proxy-authentication check.",
+            "CriticalPathEffect": "Completes before the relocated auth gate."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_resumeSession; claudeSessionMetadataStore.ts:read",
+            "Operation": "Read the persisted model before deciding whether Copilot authentication is required.",
+            "Cardinality": "One overlay read with up to six metadata lookups.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Signed-out proxy resumes rejected before this read; authenticated resumes already read it.",
+            "CriticalPathEffect": "Needed to determine the persisted model's provider, but does not require the preceding SDK load."
+          }
+        ],
+        "ScalingInput": "One cold SDK installation per package/version/target cache miss, such as after an SDK-version update with persisted sessions. This is not a per-model or per-history-item download.",
+        "EffectiveConcurrency": "The send holds its session's sequencer while awaiting resume. Other session keys can proceed. Concurrent cold SDK loads share the downloader's package/version/target promise.",
+        "CacheBehavior": "A warm module/disk cache avoids the transfer. Download failures use the existing negative-cache latch. With no native credential, bootstrap discovery does not itself need the SDK, so this send can be the operation that initiates installation.",
+        "MechanismConfidence": "High: the removed early guard, replacement guard at line 1215, direct unloaded-session send path, and SDK downloader call chain are explicit.",
+        "MagnitudeUncertainty": "Signed-out cold-resume frequency and archive transfer/extraction durations are unmeasured.",
+        "Verdict": "Reported the eager SDK load before authentication. Reading the overlay first is required for per-session routing; loading SDK session information before that decision is not."
+      },
+      {
+        "Scenario": "Change a live session's model, switch transport, then send additional turns or dispose",
+        "CriticalPath": "Same-transport changes hot-swap and persist metadata. Cross-transport changes buffer desired configuration and defer one rebuild until the next send. The send resolves required credentials before the rebuild, then resumes the transcript on the new transport. Ordinary warm sends do not re-resolve transport.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:setModel; claudeSdkPipeline.ts:setModel and setEffort",
+            "Operation": "Update model/effort on the running SDK query.",
+            "Cardinality": "At most one model and one effort control request for a changed same-transport selection; unchanged values are deduplicated.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same cached hot-swap path handled model changes.",
+            "CriticalPathEffect": "Awaited during a same-transport model change; no full startup is added."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:send and rematerializer; claudeSdkPipeline.ts:_rebindQuery",
+            "Operation": "Build tool/plugin wiring, resume the SDK session on the new transport, and release the old warm query.",
+            "Cardinality": "One replacement startup plus old-query disposal for a consumed cross-transport switch.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Cross-transport selection was unavailable; existing tool/plugin and recovery rebuilds already used the same lifecycle.",
+            "CriticalPathEffect": "The next send waits for the required transport rebuild, not the picker interaction itself."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:setModel and rematerializer; claudeSessionMetadataStore.ts:write",
+            "Operation": "Persist selected model and rebuilt working directories.",
+            "Cardinality": "One model overlay write per accepted selection and existing directory metadata persistence per rebuild.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same metadata write frequency for model changes and existing rebuilds.",
+            "CriticalPathEffect": "Selection persistence and rebuild metadata writes are awaited."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts:buildOptions; claudeProxyService.ts:_handleMessages",
+            "Operation": "Route prompts either directly to Anthropic or through the shared local proxy and Copilot API.",
+            "Cardinality": "Normal SDK control/prompt traffic per turn and LLM requests per agent/tool iteration; no new per-model request loop.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Both transports and their request paths already existed; selection changes which one serves a session, not request multiplicity.",
+            "CriticalPathEffect": "LLM requests remain on the turn path after startup/rebuild."
+          }
+        ],
+        "ScalingInput": "One rebuild per effective cross-transport switch consumed by a send, rather than per picker click. Rebuild work scales with that chat's tools/plugins, directories, and resumed history. Retained transport state is constant-sized per session.",
+        "EffectiveConcurrency": "Model changes and sends use the same per-session/per-chat sequencer. Multiple selections before a send overwrite desired state; returning to the live transport clears the pending switch. Independent chats may rebuild concurrently, as they already could for tool/plugin changes. Old warm resources are disposed through the existing pipeline replacement path.",
+        "CacheBehavior": "Applied model/effort caches deduplicate same-value updates. Cross-transport buffering does not issue control requests to the old process. Rebuild resets applied caches and replays desired configuration. Failed rebuilds preserve pending work for retry; SDK installation remains globally coalesced.",
+        "MechanismConfidence": "High: deferred state, supersession handling, per-key serialization, config deduplication, and replacement cleanup were traced.",
+        "MagnitudeUncertainty": "Startup cost, transcript size, and simultaneous chat activity vary; no measured rebuild timings are available.",
+        "Verdict": "No additional reportable regression. A deliberate transport change requires replacement, is deferred/coalesced, and does not add rebuilds to unchanged warm sends. No diff-introduced unbounded resource retention was established."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 12 changed files and all diff pages. Submitted two medium-severity findings: cross-provider catalog publication waits, and SDK loading before authentication on cold resume. No concrete historical performance-regression fix qualified for blame-based learning."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-29T11:37:38.847953159Z",
+    "CompletedAt": "2026-12-29T11:43:39.528660984Z",
+    "WallClockMilliseconds": 360680,
+    "ModelCalls": 18,
+    "InputTokens": 1481980,
+    "OutputTokens": 14092,
+    "TotalTokens": 1496072,
+    "ReasoningTokens": 5370,
+    "CacheReadTokens": 1354749,
+    "CacheWriteTokens": 127177,
+    "APIDurationMilliseconds": 339349,
+    "ToolCalls": 79,
+    "NanoAIUnits": 59444540000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 1354749,
+      "cache_write": 127177,
+      "input": 54,
+      "output": 14092
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

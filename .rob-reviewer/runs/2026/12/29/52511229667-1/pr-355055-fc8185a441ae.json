@@ -1,0 +1,251 @@
+{
+  "PullRequest": {
+    "Number": 355055,
+    "Title": "agentHost: separate Claude connection and catalog ownership",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\r\n* Read our Pull Request guidelines:\r\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\r\n* Associate an issue with the Pull Request.\r\n* Ensure that the code is up-to-date with the `main` branch.\r\n* Include a description of the proposed changes and how to test them.\r\n--\u003e\n\nMove Claude credential operations, proxy lease ownership, and model catalog refreshes out of the chat coordinator. Existing chats retain their selected transport. SDK setup waits for its own native model probe without waiting on superseded credential refreshes. Retired leases cannot start new Copilot catalog requests or publish stale results.\n\n### Validation\n\n- `pnpm run build-fast --client-only` — passed.\n- `.\\scripts\\test.bat --run src\\vs\\platform\\agentHost\\test\\node\\claudeAgent.test.ts --reporter dot` — 371 passed on Windows, including the new overlap regression test; fake SDK and isolated home.\n- `pnpm run typecheck-client` — passed.\n- `pnpm run oxlint src\\vs\\platform\\agentHost\\node\\claude\\claudeAgent.ts src\\vs\\platform\\agentHost\\node\\claude\\claudeConnection.ts src\\vs\\platform\\agentHost\\node\\claude\\claudeTransportMode.ts src\\vs\\platform\\agentHost\\test\\node\\claudeAgent.test.ts` — passed on the initial candidate. `pnpm run oxlint src\\vs\\platform\\agentHost\\node\\claude\\claudeConnection.ts src\\vs\\platform\\agentHost\\test\\node\\claudeAgent.test.ts` — passed on the final follow-up.\n- `git --no-pager diff --check` — passed.\n\n`.\\scripts\\test.bat --run src\\vs\\platform\\agentHost\\test\\node\\claudeAgent.test.ts --grep \"a credential change during SDK setup does not publish ready before the replacement catalog\" --reporter spec` failed on the initial candidate (0 passed, 1 failed): setup reported `ready` with zero models. The first fix passed in the full 371-test run.\n\n`.\\scripts\\test.bat --run src\\vs\\platform\\agentHost\\test\\node\\claudeAgent.test.ts --grep \"SDK setup preserves readiness ordering across overlapping credential refreshes\" --reporter spec` failed on the intermediate candidate (0 passed, 1 failed): setup remained `downloading` after the current catalog published. The same test passed against the base ClaudeAgent implementation (1 passed) and in the final 371-test run.\n\nNot run: cross-platform CI, E2E/replay, or live SDK/sign-in validation.\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/355055",
+    "State": "open",
+    "Draft": true,
+    "AuthorLogin": "TylerLeonhardt",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "5a56265bc564145b0f4ca5a774abff090fe89144",
+    "HeadRef": "tyl/claude-connection-catalog",
+    "HeadSHA": "fc8185a441aea0511e4801721db198bd3df31693",
+    "CreatedAt": "2026-12-29T04:29:46Z",
+    "UpdatedAt": "2026-12-29T04:36:23Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/platform/agentHost/node/claude/claudeConnection.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 189,
+      "BasePath": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "BaseLine": 899,
+      "IntroducingPath": "src/vs/platform/agentHost/node/claude/claudeAgent.ts",
+      "IntroducingCommit": "511fd2d2ee4fad95e9f8e36021444fd006d27130",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceCategory": "network",
+      "Mechanism": "A superseded catalog refresh could start one unnecessary GET models for its retired credential after asynchronous SDK-locality checks. A cold or expired credential could additionally require endpoint discovery. Results were discarded only after this network work completed.",
+      "Symptom": "Avoidable background network requests during credential rotation/sign-out overlapping SDK-cache filesystem checks; one redundant catalog request per superseded refresh that reached this window, not per model or chat. Static call-path evidence; frequency and duration are not measured.",
+      "FixedBehavior": "After the SDK-locality await, a retired connection cannot initiate its Copilot catalog request. Disposal also exits before either model-source boundary. Already-issued operations are not canceled, and SDK setup still performs its own native probe.",
+      "Evidence": "The deleted _refreshModels captured _githubToken before awaiting canLoadWithoutDownload(), then unconditionally called _fetchProxyModels(tokenAtStart) for any captured token; its stale-token check ran only after both sources settled. canLoadWithoutDownload reaches AgentSdkDownloader.resolveInstalledSdkRoot/_completedCache, which awaits filesystem operations. A credential replacement or sign-out during those awaits therefore still admitted the retired token's request. The new ClaudeConnection._refreshModels computes lease identity after the await and gates _fetchProxyModels with isCurrent \u0026\u0026 copilot at line 189. CopilotApiService.models issues GET models on every invocation; _getEntryForToken coalesces/caches discovery, not model responses.",
+      "Confidence": 0.93
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "cleanup-lifecycle",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "repeated-work",
+      "eager-work",
+      "boundary-fanout",
+      "concurrency-burst",
+      "unbounded-retention",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Agent startup and activity-gated periodic model refresh, with and without a locally installed SDK",
+        "CriticalPath": "Catalog publication awaits the SDK-locality check and all attempted model sources. Constructor enumeration and scheduler refreshes run asynchronously; the scheduler does not await them before allowing a turn.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentSdkDownloader.ts:resolveInstalledSdkRoot/_completedCache",
+            "Operation": "Check the installed SDK receipt and node_modules directory.",
+            "Cardinality": "In a packaged installation, a successful locality check performs two stat operations and one receipt read; an absent receipt stops earlier. Development overrides bypass this lookup. Setup-status refreshes perform their existing additional locality checks.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same locality checks preceded enumeration and setup-status publication.",
+            "CriticalPathEffect": "Precedes model-source enumeration and setup-status publication."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeConnection.ts:_fetchNativeModels; claudeAgentSdkService.ts:query",
+            "Operation": "Open one throwaway SDK query, request accountInfo and supportedModels over its control channel, then close and abort it.",
+            "Cardinality": "One query per actual refresh when the SDK is local; two control requests on that query, not one process per model.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "ClaudeAgent._fetchNativeModels used the same query, control requests, and finally-based close/abort.",
+            "CriticalPathEffect": "Catalog publication waits for the native source; ordinary chat sending does not await this background refresh."
+          }
+        ],
+        "ScalingInput": "One constructor refresh per agent; subsequent scheduled refreshes are activity-gated at a 30-minute cadence. Each refresh uses at most one native enumeration query, irrespective of model or chat count.",
+        "EffectiveConcurrency": "Native and Copilot model sources run through Promise.allSettled. Ordinary polls coalesce; credential/setup invalidations may overlap, as before. Account and model control requests share one native query.",
+        "CacheBehavior": "Missing SDK skips native enumeration without downloading. SDK bindings are cached after loading, but native enumeration results are not cached across completed refreshes. Overlapping ordinary refreshModels calls share the current promise. These behaviors are preserved.",
+        "MechanismConfidence": "High: before/after enumeration bodies, scheduler gating, SDK loading, and ordinary-refresh coalescing were traced.",
+        "MagnitudeUncertainty": "Actual SDK initialization time and cache filesystem latency were not measured.",
+        "Verdict": "No introduced performance regression: query cardinality, scheduling, and teardown are preserved; disposal guards prevent some unnecessary work."
+      },
+      {
+        "Scenario": "Copilot sign-in, credential replacement, sign-out, and endpoint changes",
+        "CriticalPath": "Authentication awaits proxy acquisition, commits the new connection, then launches catalog refresh without awaiting it. Model availability awaits the merged refresh, but authentication does not wait for CAPI enumeration.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeProxyService.ts:start; shared/loopbackProxyServer.ts:acquire/_ensureRuntime",
+            "Operation": "Acquire a lease on the loopback HTTP server, binding a listener when needed.",
+            "Cardinality": "One shared listener per live proxy runtime, not per authentication caller. Replacement acquires before releasing the old lease.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same shared server and acquire-before-release replacement sequence were used.",
+            "CriticalPathEffect": "Authentication awaits acquisition; acquire-before-release avoids rebinding during normal rotation."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeConnection.ts:_fetchProxyModels; shared/copilotApiService.ts:models/_getEntryForToken/_buildClientForToken",
+            "Operation": "Discover CAPI endpoints if required, then issue GET models.",
+            "Cardinality": "One models invocation per eligible refresh. A valid cached client avoids discovery; cold/expired discovery is shared per token. A retired refresh now skips the invocation if retirement occurred during its preceding locality check.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same models/discovery boundaries existed, but a refresh superseded during the locality await could still issue a retired credential's request before its result was discarded.",
+            "CriticalPathEffect": "The models request runs alongside native enumeration and gates merged catalog publication, not authentication completion."
+          }
+        ],
+        "ScalingInput": "One proxy acquisition per accepted changed nonempty credential and one refresh per committed replacement/sign-out; unchanged credentials and repository-resource authentication do not restart the proxy. No per-model or per-chat catalog fan-out.",
+        "EffectiveConcurrency": "Concurrent proxy acquisitions share the bind. Authentication operations invalidate older operations and release superseded handles on arrival. Changed credentials still start independent refreshes; ordinary polls join the latest refresh.",
+        "CacheBehavior": "The proxy shares its runtime and in-flight bind. CopilotApiService shares client discovery per token and reuses unexpired clients; model responses themselves are not cached. Source failures do not introduce new automatic retries.",
+        "MechanismConfidence": "High: token short-circuits, lease ownership, runtime bind sharing, HTTP issuance, and client caching were inspected. The removed retired-refresh request mechanism was recorded with blame provenance.",
+        "MagnitudeUncertainty": "Credential-change overlap frequency and network request durations are unknown; the eliminated request count is established statically.",
+        "Verdict": "No new regression. The diff reduces redundant requests for retired connections without increasing current-credential request cardinality."
+      },
+      {
+        "Scenario": "Explicit or first-use SDK download and user-requested configuration reload, including overlapping authentication changes",
+        "CriticalPath": "The existing setup sequencer awaits SDK availability and its own fresh catalog refresh before finishing setup. The refresh retains its own native probe rather than joining a later credential refresh. Discovery restart remains in the existing setup flow.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/agentSdkSetupChannel.ts:_download/_lookAgain; claude/claudeAgentSdkService.ts:ensureAvailable; agentSdkDownloader.ts:loadSdkRoot/_resolveOrDownload",
+            "Operation": "Download the SDK when unavailable, then refresh discovery and model sources.",
+            "Cardinality": "One shared download per destination while in flight; no download when already local. Fresh catalog enumeration remains one native query plus at most one proxy models request per refresh.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Setup already downloaded through the same downloader and awaited its own _startModelRefresh promise; it did not await replacement refreshes.",
+            "CriticalPathEffect": "Explicit setup completion awaits download and its own refresh, not completion of later credential refreshes."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentSdkDownloader.ts:recordDownloadConsent/_resolveOrDownload; claude/claudeAgentSdkService.ts:listSessions",
+            "Operation": "Persist download consent, install/check cached SDK files, and reread sessions after discovery restarts.",
+            "Cardinality": "Consent is written only if newly granted; installation is shared per download destination. Concurrent SDK listSessions calls share one in-flight listing.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same consent, installation, and discovery operations were invoked by the setup channel.",
+            "CriticalPathEffect": "Existing installation and refresh work precedes setup completion; discovery restart is not newly awaited by this diff."
+          }
+        ],
+        "ScalingInput": "One setup operation per consumed request or completed lazy download. Installed archive size controls download/extraction cost; independent credential changes can cause their existing additional enumerations.",
+        "EffectiveConcurrency": "Setup-channel operations are serialized. Download work is deduplicated by package/version/target directory. Each refresh runs native and eligible proxy sources concurrently; unrelated credential refreshes are not globally serialized behind setup.",
+        "CacheBehavior": "Installed SDKs avoid downloading. In-flight downloads share the destination cache-directory promise; background failures use the existing negative-cache latch, while explicit user interest permits retry. Model refresh invalidations remain fresh rather than reusing superseded inputs.",
+        "MechanismConfidence": "High: setup callbacks, sequencer ownership, downloader caches, and the added overlap test establish unchanged critical-path ownership and fresh-refresh behavior.",
+        "MagnitudeUncertainty": "Download size/duration and native probe duration depend on the deployed SDK and environment; no runtime timings were collected.",
+        "Verdict": "No introduced regression: this preserves the base setup wait rather than adding a wait for later authentication work. Retired proxy requests can now be skipped while the required native probe still completes."
+      },
+      {
+        "Scenario": "Chat creation, first-send materialization, ordinary rebuild, and explicit transport switching",
+        "CriticalPath": "Transport resolution remains synchronous and performs no I/O. First send awaits existing SDK startup and metadata persistence; subsequent sends use the existing pipeline. Only a pending explicit switch resolves transport again.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgentSession.ts:_materialize/rematerialize; claudeAgentSdkService.ts:startup",
+            "Operation": "Launch or rebuild the SDK process with the selected transport.",
+            "Cardinality": "One startup per materialization/rebuild, unchanged; ordinary sends reuse the pipeline.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same session methods received transport from ClaudeAgent._ensureAuthenticated and issued the same startups.",
+            "CriticalPathEffect": "Required before the affected chat can send; synchronous connection resolution adds no boundary wait."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:_persistSessionOverlay; claudeSessionMetadataStore.ts:write",
+            "Operation": "Persist chat overlay metadata using one database reference and a fixed set of metadata writes.",
+            "Cardinality": "One overlay write per existing materialization path, batching only the supplied fields; working-directory updates retain their existing send-time write.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical database persistence occurred after startup.",
+            "CriticalPathEffect": "Materialization awaits persistence as before."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts:send/_bindWarmQuery; claudeProxyService.ts:_handleMessages",
+            "Operation": "Queue a prompt through the existing SDK query; proxy-routed requests continue through the existing loopback/CAPI messages path.",
+            "Cardinality": "Existing per-turn prompt/request flow; this diff adds no catalog enumeration or additional message request to a send.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same pipeline and transport-specific network path handled each turn.",
+            "CriticalPathEffect": "The send awaits its matching result as before."
+          }
+        ],
+        "ScalingInput": "One SDK launch per materialization or required rebuild; sends serialize per session key. Model catalog size does not multiply transport resolution or launch operations.",
+        "EffectiveConcurrency": "The existing per-session sequencer prevents duplicate first-send materialization for the same key. Independent sessions can proceed concurrently; no new limiter or concurrency burst is introduced.",
+        "CacheBehavior": "Live chats retain their materialized transport and warm pipeline. SDK bindings remain cached. Transport resolution reads the current connection without triggering catalog refresh, proxy acquisition, or SDK download.",
+        "MechanismConfidence": "High: changed transport-resolution call sites and session materialize/rebuild/send paths were compared with the removed helper.",
+        "MagnitudeUncertainty": "SDK startup and backend response latency vary, but the diff does not change boundary counts or scheduling.",
+        "Verdict": "No performance regression: the changed call sites delegate the same in-memory transport decision and preserve launch, persistence, and send behavior."
+      },
+      {
+        "Scenario": "Provider disposal and superseded authentication cleanup",
+        "CriticalPath": "Provider disposal aborts live chat controllers, disposes chat entries, then releases the connection's proxy lease through registration order. Pending authentication handles are released if they arrive after cancellation.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeAgent.ts:dispose/shutdown; claudeSdkPipeline.ts:constructor/shutdownAndWait",
+            "Operation": "Abort chat processes and invoke existing SDK asynchronous disposal/exit handling.",
+            "Cardinality": "One existing teardown per live pipeline; graceful shutdown remains memoized. New guards prevent model-source work from beginning after disposal is observed.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Chat controllers and pipelines were disposed before the manually released proxy handle; SDK cleanup calls were already present.",
+            "CriticalPathEffect": "Graceful shutdown awaits its existing drains; hard disposal retains its existing asynchronous SDK-cleanup behavior."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/claude/claudeConnection.ts:dispose/_replaceCopilot; shared/loopbackProxyServer.ts:_releaseHandle/_teardownRuntime",
+            "Operation": "Release proxy leases and close the loopback listener/connections when the final lease is released.",
+            "Cardinality": "One release per owned or superseded handle, with idempotent runtime release; server teardown occurs only at zero references.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "ClaudeAgent released its handle after super.dispose using the same refcounted proxy service.",
+            "CriticalPathEffect": "Proxy release remains ordered after chat-entry disposal and is not moved onto message handling."
+          }
+        ],
+        "ScalingInput": "Existing cleanup scales with live chat count and outstanding authentication operations, not model count. One active proxy lease is owned by the connection.",
+        "EffectiveConcurrency": "Hard disposal initiates the same synchronous abort/disposal chain; graceful shutdown retains its existing memoized drain and per-session teardown sequencing. Pending proxy acquisitions are invalidated rather than serialized.",
+        "CacheBehavior": "Disposal clears the catalog and cancels pending authentication ownership. Native query finally blocks remain responsible for closing already-started enumerations. No new long-lived map or result cache is added.",
+        "MechanismConfidence": "High: disposable registration order, authentication cancellation checks, pipeline cleanup, and proxy refcount release were traced.",
+        "MagnitudeUncertainty": "Process exit duration depends on SDK behavior; already-started native enumerations retain their pre-existing completion-based cleanup.",
+        "Verdict": "No introduced retention or cleanup regression. Ownership is relocated while teardown order is preserved and post-disposal work admission is reduced."
+      }
+    ],
+    "Summary": "Reviewed the complete five-file inventory and all diff content for the performance focus. No high-confidence diff-introduced performance regressions found. Recorded one concrete fix preventing retired catalog refreshes from initiating redundant network requests, with introducing-commit provenance. Assessment is static; live SDK and network timings are unmeasured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-29T11:31:32.287835842Z",
+    "CompletedAt": "2026-12-29T11:37:34.190620741Z",
+    "WallClockMilliseconds": 361902,
+    "ModelCalls": 13,
+    "InputTokens": 789643,
+    "OutputTokens": 10827,
+    "TotalTokens": 800470,
+    "ReasoningTokens": 5074,
+    "CacheReadTokens": 684795,
+    "CacheWriteTokens": 104809,
+    "APIDurationMilliseconds": 269649,
+    "ToolCalls": 52,
+    "NanoAIUnits": 43885000000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 684795,
+      "cache_write": 104809,
+      "input": 39,
+      "output": 10827
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
