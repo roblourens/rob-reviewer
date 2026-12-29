@@ -1,0 +1,320 @@
+{
+  "PullRequest": {
+    "Number": 336410,
+    "Title": "feat: bundle generated code cache into product",
+    "Body": "Today main, extension host, shared process, pty host, and agent host repeatedly parses and compiles its startup modules. This change moves that work to build time. CI launches the packaged application once, generates a compile cache for each process, and bundles the caches with the product. At runtime, caches are consumed in portable, read-only mode, so application resources are never modified.\r\n\r\nDepends on https://github.com/microsoft/vscode/pull/336697",
+    "URL": "https://github.com/microsoft/vscode/pull/336410",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "deepak1556",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "90da900128e93064765cc94c989059265443b389",
+    "HeadRef": "robo/generate_code_cache_ci",
+    "HeadSHA": "747914899a9ae2165732feed9e6f4b9df64ddcdc",
+    "CreatedAt": "2026-09-16T12:13:51Z",
+    "UpdatedAt": "2026-12-14T18:02:41Z",
+    "MergedAt": "2026-09-26T18:21:54Z",
+    "Labels": []
+  },
+  "Findings": [],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "cache-lifecycle",
+      "eager-work",
+      "boundary-fanout",
+      "repeated-work",
+      "serialization-allocation",
+      "cleanup-lifecycle",
+      "concurrency-burst",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Build desktop bootstrap bundles and package the application",
+        "CriticalPath": "Packaging waits for bundling and resource preparation. The former main.ts implementation is now bundled as mainImpl.ts; main.ts becomes a separate cache-enabling wrapper.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "build/next/index.ts: bundle bootstrap-entry-point loop and output-writing loop",
+            "Operation": "Read source modules and write bundled JavaScript and source maps.",
+            "Cardinality": "One additional small wrapper bundle; the prior main implementation is emitted as mainImpl.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Three bootstrap bundles, including the substantial main implementation in main.js.",
+            "CriticalPathEffect": "Adds a bounded bootstrap build step before packaging."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "build/lib/esbuild.ts: runEsbuildBundle",
+            "Operation": "Launch the existing esbuild orchestration script.",
+            "Cardinality": "One orchestration subprocess per requested bundle task, unchanged.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same subprocess performed desktop bundling.",
+            "CriticalPathEffect": "Packaging already waits for this subprocess."
+          }
+        ],
+        "ScalingInput": "Four desktop bootstrap entry points instead of three; the substantial main implementation is moved, not duplicated into both main entry points.",
+        "EffectiveConcurrency": "General bundle entry points use Promise.all; bootstrap entry points are built sequentially. Packaging tasks are also sequential.",
+        "CacheBehavior": "The mainImpl import is explicitly external in the main wrapper. Existing tree-shaking and package-external behavior remain enabled.",
+        "MechanismConfidence": "High confidence in entry-point separation and sequential bootstrap scheduling from the build code.",
+        "MagnitudeUncertainty": "Bundle sizes and build durations were not available.",
+        "Verdict": "No actionable regression established: the substantial main bundle is relocated, with a bounded additional wrapper."
+      },
+      {
+        "Scenario": "Generate packaged compile caches during supported release builds",
+        "CriticalPath": "The package task launches the packaged application and waits for exit, validates all five process-kind caches, then removes temporary portable data. Application exit waits for readiness markers and the Eventually lifecycle phase.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "build/lib/nodeCompileCache.ts: runCacheGeneration",
+            "Operation": "Spawn the packaged application and collect its stdout and stderr.",
+            "Cardinality": "One application subprocess per supported release package task, with a 120-second termination timer.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Packaging did not run the application to generate compile caches.",
+            "CriticalPathEffect": "New intentional prerequisite for completing a cache-bearing package."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/code/electron-main/app.ts: startup; src/vs/platform/utilityProcess/electron-main/utilityProcess.ts: doStart",
+            "Operation": "Start or reuse shared, PTY, agent, and extension host utility processes.",
+            "Cardinality": "Shared, PTY, and agent hosts are application-scoped; extension hosts follow window/host allocation. The added agent start joins an existing start rather than spawning per window.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Processes started through existing window connections and feature demand, without a cache-generation readiness barrier.",
+            "CriticalPathEffect": "Generation waits for the required processes; ordinary startup does not execute this forced-start block."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/base/node/nodeCompileCache.ts: markNodeCompileCacheReady and waitForNodeCompileCacheReady; build/lib/nodeCompileCache.ts: validateNodeCompileCache",
+            "Operation": "Flush caches, write readiness markers, poll pending markers, enumerate generated directories, and remove temporary data.",
+            "Cardinality": "Five readiness kinds; polling checks only pending kinds every 50 ms. Successful validation performs two directory reads and one marker removal per kind, plus work linear in generated entries.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No compile-cache generation, marker polling, or generated-cache validation.",
+            "CriticalPathEffect": "Cache flushing and marker completion precede application exit; validation follows exit."
+          }
+        ],
+        "ScalingInput": "Five fixed process kinds, generated module-cache entries, and windows opened by the fresh portable application. Validation enumerates cache entries rather than launching a subprocess per entry.",
+        "EffectiveConcurrency": "One application launch per selected package task. Window readiness, shared-process readiness, one PTY latency request, and the coalesced agent-host start run concurrently. AgentHostProcessManager reuses an in-flight start promise.",
+        "CacheBehavior": "Each generation deletes the previous output cache and uses fresh portable data. Each process kind has a separate cache directory. Validation requires one matching architecture tag per kind.",
+        "MechanismConfidence": "High confidence in the fixed process cardinality, grouping, generation gates, and explicit filesystem operations.",
+        "MagnitudeUncertainty": "Generated byte counts, startup log volume, and CI execution times were not available.",
+        "Verdict": "The additional build work is the intended artifact-generation operation. No independently demonstrated performance bug or collection-sized subprocess fan-out was found."
+      },
+      {
+        "Scenario": "Start the packaged desktop application with available caches",
+        "CriticalPath": "main.ts enables the cache before dynamically loading mainImpl. Recognized utility processes enable their cache before loading the ESM entry point. Existing application initialization and window opening then proceed.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/base/node/nodeCompileCache.ts: enableNodeCompileCache",
+            "Operation": "Check the process-kind directory and enumerate its version-tag entries when present.",
+            "Cardinality": "One existsSync and, when the directory exists, one readdirSync per recognized process initialization; not per workspace file or extension.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No packaged Node compile-cache directory probe.",
+            "CriticalPathEffect": "These new synchronous operations precede the relevant module graph loading."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/main.ts: dynamic mainImpl import; src/vs/base/node/nodeCompileCache.ts: enableCompileCache call",
+            "Operation": "Load the separated main implementation and request native compile-cache consumption for subsequently loaded modules.",
+            "Cardinality": "One mainImpl import per main-process launch. Native cache-entry work depends on subsequently loaded modules.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The main implementation was loaded directly as main.js and startup modules compiled without this packaged-cache setup.",
+            "CriticalPathEffect": "The import is on startup's critical path; cache consumption is intended to replace repeated compilation."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/utilityProcess/electron-main/utilityProcess.ts: doStart",
+            "Operation": "Fork utility processes through existing feature and window-connection paths.",
+            "Cardinality": "Existing process allocation is unchanged in ordinary runtime mode.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same feature and window-connection paths launched utility processes.",
+            "CriticalPathEffect": "Existing process readiness remains necessary for the features using each host."
+          }
+        ],
+        "ScalingInput": "One initialization per process launch: one main process, application-scoped utility hosts as needed, and extension hosts according to windows and host allocation.",
+        "EffectiveConcurrency": "No new global serialization or forced utility startup during ordinary launches. Generation and measurement readiness waits are environment-gated.",
+        "CacheBehavior": "Cache directories are separated by process kind; the preliminary match uses Node version and architecture. Runtime consumption requests portable, read-only mode. Status retention is one bounded object per process.",
+        "MechanismConfidence": "High confidence in the once-per-process probes, bounded retained status, and runtime gating.",
+        "MagnitudeUncertainty": "The upstream native cache implementation and generated artifacts were not available; net deserialization, I/O, memory, and compilation costs could not be quantified.",
+        "Verdict": "No high-confidence regression established. Added directory probes are bounded, and the diff does not establish that cache-consumption overhead exceeds the compilation it replaces."
+      },
+      {
+        "Scenario": "Activate extensions in local Node extension hosts",
+        "CriticalPath": "Existing host launch and IPC handshake precede extension activation. The added hook runs after existing eager extension activation completes.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/extensions/electron-main/extensionHostStarter.ts: start",
+            "Operation": "Start the window-bound extension-host utility process.",
+            "Cardinality": "One launch for each existing allocated extension host, unchanged by the readiness hook.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same extension-host launch path and allocation were used.",
+            "CriticalPathEffect": "The existing host launch remains necessary before extension execution."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/services/extensions/electron-browser/localProcessExtensionHost.ts: _establishProtocol and _performHandshake",
+            "Operation": "Acquire a MessagePort and perform the existing extension-host initialization handshake.",
+            "Cardinality": "Existing handshake per host; the new eager-activation hook adds no per-extension IPC call.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical protocol establishment and handshake.",
+            "CriticalPathEffect": "Already on the extension-host readiness path."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/api/node/extHostExtensionService.ts: _onEagerExtensionsActivated; src/vs/base/node/nodeCompileCache.ts: markNodeCompileCacheReady",
+            "Operation": "Optionally flush generated cache and write one readiness marker or one measurements record.",
+            "Cardinality": "At the startup hook, one call per host; no marker or measurements write in normal runtime mode.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Eager activation completed without this cache-readiness hook.",
+            "CriticalPathEffect": "Generation flushing occurs after eager activation; ordinary mode does not add cache-writing work."
+          }
+        ],
+        "ScalingInput": "One hook per extension-host service startup, not one hook per activated extension. Module-loading volume still depends on installed and activated extensions.",
+        "EffectiveConcurrency": "Existing extension activation scheduling is unchanged. ExtensionHostStarter continues to allocate hosts using the existing window utility-process path.",
+        "CacheBehavior": "The extension host selects its own packaged cache kind. Normal readiness calls only log status; cache flushing and marker writes require generation mode, and measurement writes require an explicit measurements directory.",
+        "MechanismConfidence": "High confidence in the single startup-hook placement and conditional writes.",
+        "MagnitudeUncertainty": "Cache hit rates for extension modules and native cache-miss overhead were not available.",
+        "Verdict": "No additional extension activation, per-extension readiness I/O, or demonstrated retention regression."
+      },
+      {
+        "Scenario": "Run development builds or platforms without a matching packaged cache",
+        "CriticalPath": "Cache setup returns before enabling the native cache in development or when a matching version/architecture directory is absent; existing module startup continues.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/base/node/nodeCompileCache.ts: enableNodeCompileCache lines 55-75",
+            "Operation": "Probe the cache directory and optionally enumerate tags before recording a missing or development status.",
+            "Cardinality": "One existence check and at most one directory enumeration per initialization.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Startup proceeded without these directory probes.",
+            "CriticalPathEffect": "Bounded synchronous work before continuing uncached startup."
+          }
+        ],
+        "ScalingInput": "One directory probe per recognized process initialization; an existing kind directory may contain a small set of runtime tags.",
+        "EffectiveConcurrency": "No readiness polling or process fan-out is started by a missing cache. Existing process startup concurrency is preserved.",
+        "CacheBehavior": "Missing and development states are recorded without a retry loop. Runtime code neither generates replacement caches nor accumulates new cache directories.",
+        "MechanismConfidence": "High confidence in the early-return paths and absence of retries or runtime cache writes.",
+        "MagnitudeUncertainty": "Filesystem latency varies by installation medium; no timings were available.",
+        "Verdict": "No scaling failure, repeated negative-cache work, or actionable regression established from the bounded probes."
+      },
+      {
+        "Scenario": "Explicit cache measurement and forced host readiness",
+        "CriticalPath": "Only generation or measurement mode waits for window readiness, shared-process readiness, a PTY latency RPC, and agent-host startup before scheduling Eventually. Optional statistics are written at readiness points.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/terminal/node/ptyHostService.ts: getLatency; src/vs/platform/terminal/node/ptyService.ts: getLatency",
+            "Operation": "Issue one latency RPC, starting the PTY host only if absent; the receiving method returns an empty result without creating terminals.",
+            "Cardinality": "One extra latency request per flagged application startup, not per window or terminal.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No explicit startup latency RPC; the PTY host started on existing demand.",
+            "CriticalPathEffect": "Awaited only in generation or measurement mode."
+          },
+          {
+            "Kind": "subprocess",
+            "Location": "src/vs/platform/agentHost/electron-main/electronAgentHostStarter.ts: start; src/vs/platform/shell/node/shellEnv.ts: getResolvedShellEnv",
+            "Operation": "Resolve shell environment if needed before starting or reusing the agent host.",
+            "Cardinality": "At most one shared shell-resolution launch per main-process lifetime on applicable Unix launches; zero extra shell launches for a cached result.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The operation was reached on lazy agent use and other existing shell-environment consumers, not through this explicit forced-start block.",
+            "CriticalPathEffect": "Forced agent startup now joins this existing operation in flagged modes only."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/platform/agentHost/node/agentHostBootstrap.ts: createAgentHostRuntime; src/vs/code/electron-utility/sharedProcess/sharedProcessMain.ts: initServices",
+            "Operation": "Initialize existing runtime configuration, storage services, logging, and shared-process configuration/storage access.",
+            "Cardinality": "Once per corresponding host startup; shared configuration and storage initialization run concurrently. No new per-workspace or per-extension initialization loop.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The same services initialized when the hosts were started through normal demand.",
+            "CriticalPathEffect": "Existing host initialization is reached earlier in flagged modes; ordinary demand timing is unchanged."
+          },
+          {
+            "Kind": "network",
+            "Location": "src/vs/platform/agentHost/node/agentHostMain.ts: startLocalAgentHostEndpoint and startWebSocketServer",
+            "Operation": "Start the existing local protocol endpoint and, only when configured by environment, an additional WebSocket listener.",
+            "Cardinality": "One local endpoint per agent host; configured listener is conditional. The added cache hook itself issues no network request.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These endpoints were initialized on existing lazy agent-host startup rather than the flagged forced-start path.",
+            "CriticalPathEffect": "Existing endpoint initialization precedes the agent readiness marker during generation."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/base/node/nodeCompileCache.ts: markNodeCompileCacheReady measurements block",
+            "Operation": "Serialize fixed process statistics and write a per-kind JSON record when explicitly requested.",
+            "Cardinality": "One small fixed-shape snapshot per readiness call; no traversal of workspace contents or extension collections.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No cache-specific statistics serialization or measurement-file write.",
+            "CriticalPathEffect": "Synchronous at the diagnostic readiness point only when a measurements directory is configured."
+          }
+        ],
+        "ScalingInput": "One application-scoped PTY latency RPC and one coalesced agent start, plus readiness promises for opened windows. Measurement records are fixed per-kind snapshots rather than extension or workspace inventories.",
+        "EffectiveConcurrency": "The readiness operations are grouped in Promise.all. Shell-environment resolution is shared rather than repeated per window; the PTY proxy starts or reuses its application-scoped host.",
+        "CacheBehavior": "Agent startup joins _startPromise and reuses an existing connection. Unix shell environment resolution caches its promise process-wide, including joining in-flight work; Windows and CLI-origin launches can skip it.",
+        "MechanismConfidence": "High confidence in flag isolation, actual RPC cardinality, startup coalescing, and shell-resolution caching.",
+        "MagnitudeUncertainty": "Host initialization time, shell configuration costs, and diagnostic snapshot sizes were not measured.",
+        "Verdict": "The forced work is isolated to explicit generation/measurement workflows. No accidental ordinary-startup eager host launch or uncoalesced window-sized process burst was found."
+      },
+      {
+        "Scenario": "Merge macOS architecture builds into a universal application",
+        "CriticalPath": "Universal packaging cross-copies the compile-cache directory before invoking the existing universal-app merger.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "filesystem",
+            "Location": "build/darwin/create-universal-app.ts: crossCopyPlatformDir call for node-compile-cache",
+            "Operation": "Check both input directories and recursively copy the missing cache tree.",
+            "Cardinality": "At most one recursive copy for this directory per universal merge, linear in generated cache entries and bytes.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The merger had no compile-cache directory to reconcile.",
+            "CriticalPathEffect": "Adds intended artifact preparation before merging the two app bundles."
+          }
+        ],
+        "ScalingInput": "The generated cache directory tree and total cache bytes; generation is selected for arm64, so the common case copies that tree once into the x64 input.",
+        "EffectiveConcurrency": "The recursive copy is synchronous and sequential before the existing merger; it is build-time work, not runtime UI work.",
+        "CacheBehavior": "Cross-copy runs only when one input has the directory and the other does not. Runtime version/architecture matching prevents an x64 process from selecting arm64 tags.",
+        "MechanismConfidence": "High confidence in the existence guards and single-directory copy cardinality.",
+        "MagnitudeUncertainty": "Generated cache size and universal-package copy duration were not available.",
+        "Verdict": "No unnecessary repeated copy or runtime critical-path regression demonstrated."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all 17 changed files and complete diff contents. Traced startup, extension activation, cache misses, generation, diagnostics, bundling, and universal packaging. No high-confidence diff-introduced performance regressions qualified for submission. The change adds intentional build-time cache generation; no concrete prior regression with an identifiable introducing change was established for regression-fix reporting. Review was read-only; native runtime cache internals and generated artifact measurements were unavailable."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2026-12-29T19:09:30.473335828Z",
+    "CompletedAt": "2026-12-29T19:13:00.013986918Z",
+    "WallClockMilliseconds": 209540,
+    "ModelCalls": 10,
+    "InputTokens": 682577,
+    "OutputTokens": 8644,
+    "TotalTokens": 691221,
+    "ReasoningTokens": 2508,
+    "CacheReadTokens": 566376,
+    "CacheWriteTokens": 116171,
+    "APIDurationMilliseconds": 186957,
+    "ToolCalls": 69,
+    "NanoAIUnits": 43356510000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 566376,
+      "cache_write": 116171,
+      "input": 30,
+      "output": 8644
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
