@@ -1,0 +1,280 @@
+{
+  "PullRequest": {
+    "Number": 351880,
+    "Title": "webview: bound the active resource cache",
+    "Body": "Fixes #320928.\r\n\r\nWebview resources now share a **64 MiB response-body budget per origin**. A large JavaScript bundle can use all of the budget; there is no 1 MiB per-file cutoff. A separate 64-entry limit bounds the number of tiny or empty resources. When a write would exceed either limit, the worker evicts the oldest entries needed to make room. Replacements don’t double-count the old body, and resources larger than the total budget still stream without being cached.\r\n\r\nThe measured body size is stored with its GET cache key, so eviction after restart needs neither a separate index nor reads of cached bodies. Pending writes have their own bounded lifetime and cannot hold Electron resource slots after streaming finishes. Versioned activation cleanup, full URLs, host authorization, ETag revalidation and Range bypass are preserved. Image preview and lookups in already oversized caches are unchanged.\r\n\r\n",
+    "URL": "https://github.com/microsoft/vscode/pull/351880",
+    "State": "closed",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "4d62a3cefb170288ef3b254a32fa4f740c342429",
+    "HeadRef": "agents/resource-cache-bounding-fix",
+    "HeadSHA": "18600f76b72152de107cf483ddab7c1485a59db7",
+    "CreatedAt": "2026-12-03T22:50:13Z",
+    "UpdatedAt": "2026-12-04T06:30:46Z",
+    "MergedAt": "2026-12-04T06:30:44Z",
+    "Labels": [
+      "freeze-slow-crash-leak",
+      "webview",
+      "perf"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js",
+      "FixedSide": "RIGHT",
+      "FixedLine": 339,
+      "BasePath": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js",
+      "BaseLine": 642,
+      "IntroducingPath": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js",
+      "IntroducingCommit": "17d3b86b9361cba49d8d0238787d9aa590e657ca",
+      "MechanismFamily": "cleanup-lifecycle",
+      "PerformanceCategory": "latency",
+      "Mechanism": "Slow cache persistence retained all 32 Electron host-response semaphore slots after response bodies had finished streaming, placing unrelated subsequent resource loads behind cache-storage latency.",
+      "Symptom": "Webview resource loading stalls once 32 cacheable responses occupy slots while Cache.put is slow or stalled; later resources cannot even issue host requests. This consequence is established statically by the semaphore/finalizer call path and represented by the new slow-storage test, not by measured timings.",
+      "FixedBehavior": "Release the cache branch's host-body ownership at end of streaming, independently of subsequent cache locks, enumeration, eviction, and persistence. Outstanding persistence is instead bounded by 64 writes and 64 MiB of admitted body bytes per worker.",
+      "Evidence": "In the base diff, processResourceRequest creates createJoinedFinalizer(releaseHostResourceResponseBody, 2), releases one side when the response stream finishes, and releases the other only in the Cache.put promise chain's .finally at base line 642. The worker's Electron semaphore has 32 slots, acquired before posting load-resource; therefore 32 completed responses whose cache persistence is stalled prevent subsequent host requests from starting. The PR's cacheResource now calls releaseBody when blob consumption completes at added line 339, before awaiting putCacheEntry at line 341. The added slow-storage test consumes the first response, blocks cache.put, and models another 65 loads completing without waiting for persistence. Blame of the old persistence-dependent finalizer identifies commit 17d3b86b9361cba49d8d0238787d9aa590e657ca.",
+      "Confidence": 0.98
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "cache-lifecycle",
+      "unbounded-retention",
+      "cleanup-lifecycle",
+      "serialization-allocation",
+      "boundary-fanout",
+      "concurrency-burst",
+      "repeated-work"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Cold and warm GET loads of webview scripts, styles, and other local or remote resources",
+        "CriticalPath": "Client resolution, cache open/match, an Electron host-body slot when applicable, host authorization/containment and file metadata, then response streaming must complete as needed by the consumer. New body collection and cache persistence do not gate returning or consuming the response; persistence is off the critical path.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:processResourceRequest",
+            "Operation": "CacheStorage.open and Cache.match for cache-eligible GETs",
+            "Cardinality": "One open and one match per request, both cold and warm; keys retain full URLs including query strings.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same open and match were awaited before host requests.",
+            "CriticalPathEffect": "Awaited before requesting the host."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:processResourceRequest; src/vs/workbench/contrib/webview/browser/pre/index.html:load-resource forwarding",
+            "Operation": "Resolve browser clients and send load-resource through the outer frame to WebviewElement; return resource status and body.",
+            "Cardinality": "One logical request per fetch, normally one outer-frame recipient; multiple matching frames receive the same request ID. A warm cache still requires host revalidation. Transferable streams carry body data; Safari sends chunk/end messages.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical host messaging and revalidation, including chunk fallback.",
+            "CriticalPathEffect": "Host response is required even on cache hits, preserving authorization and ETag revalidation."
+          },
+          {
+            "Kind": "filesystem",
+            "Location": "src/vs/workbench/contrib/webview/browser/resourceLoading.ts:loadLocalResource/checkResolvedContainment; src/vs/platform/files/common/fileService.ts:doReadFileStream",
+            "Operation": "Containment realpath/stat checks, metadata validation, and body read on a miss or changed ETag",
+            "Cardinality": "Normally one resource realpath and metadata validation per fetch; resolving roots or fallback path components is conditional and unchanged. One body stream on a cold/changed resource, none on a successful unchanged-ETag validation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same filesystem checks and reads, with validation awaited before body creation when an ETag is provided.",
+            "CriticalPathEffect": "Containment and validation precede successful response; body availability gates resource consumption."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/files/common/diskFileSystemProviderClient.ts:stat/realpath/readFileStream; src/vs/workbench/contrib/webview/browser/webviewElement.ts:loadResource",
+            "Operation": "Provider metadata/stream operations across IPC, or the remote connection for remote resources; remote environment acquisition when required",
+            "Cardinality": "Provider calls follow actual containment/validation/read operations, not all cache entries. Remote environment uses a service-level cached promise rather than a fresh environment fetch per resource.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same IPC/remote operations and environment caching.",
+            "CriticalPathEffect": "Metadata and uncached body reads are on the resource-load path; unchanged by this PR."
+          }
+        ],
+        "ScalingInput": "Requested full URLs, their sizes, conditional containment path/root counts, and actual cache misses after eviction; no new host fan-out or per-cache-key file reads.",
+        "EffectiveConcurrency": "Electron window resources retain the existing 32-slot host semaphore. Browser requests are not globally host-limited. Cache ingestion is capped at 64 pending writes and 64 MiB admitted bytes per worker; persistence is serialized per worker and origin-locked without waiting for another scope.",
+        "CacheBehavior": "Warm entries supply ETags, not authorization bypass. 304 consumes the stored body without rewriting it. 401/404 and Range responses are not newly cached. Cold or modified ETagged 200 responses may schedule bounded cache writes.",
+        "MechanismConfidence": "High: fetch routing, authorization, provider calls, ETag validation, and response/cache finalizer ordering were traced.",
+        "MagnitudeUncertainty": "No timings were measured; actual body sizes, remote latency, and cache hit rates vary by extension.",
+        "Verdict": "No introduced high-confidence regression: host and filesystem critical paths are unchanged, and persistence no longer retains completed Electron body slots."
+      },
+      {
+        "Scenario": "Repeated query variants, replacements, differently sized bundles, and worker restarts",
+        "CriticalPath": "Resource responses stream independently; admission, Blob collection, key enumeration, eviction, and put must finish only for future cache availability.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:cacheResource",
+            "Operation": "Count streamed chunks and collect the admitted cache branch into a Blob",
+            "Cardinality": "At most 64 admitted concurrent writes and 64 MiB of aggregate counted bytes per worker; oversized or aggregate-over-budget branches terminate without persisting partial bodies.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The tee's cache branch went directly to Cache.put without this explicit byte admission or Blob staging.",
+            "CriticalPathEffect": "Off the consumer's critical path; streaming can proceed on the separate response branch."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:putCacheEntry",
+            "Operation": "Open cache, enumerate replacement keys and all keys, delete oldest entries required by the budget, and put the new body with size metadata on its request key",
+            "Cardinality": "Per accepted write: one open, two keys calls, one put, and deletes of the evicted prefix. Successfully bounded caches have at most 64 existing keys; replacements exclude the old body from budget accounting. Enumeration reads keys, not cached bodies.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "One cache open and put per eligible successful load, with no active-cache entry/byte eviction or size-key bookkeeping.",
+            "CriticalPathEffect": "Serialized background persistence; not awaited by response consumption."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:putCacheEntry navigator.locks.request",
+            "Operation": "Acquire an origin-wide cache writer lock only if immediately available",
+            "Cardinality": "One non-waiting lock attempt per locally serialized write; only one scope can mutate the origin's cache at a time.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No origin-wide writer lock; cache puts could overlap.",
+            "CriticalPathEffect": "No cross-scope waiting on either resource loads or cache writes; unavailable locks skip optional persistence."
+          }
+        ],
+        "ScalingInput": "Distinct full URLs including cache-busting query variants and cumulative response-body sizes; persistent entries are bounded to 64 and 64 MiB per origin rather than lifetime history.",
+        "EffectiveConcurrency": "Stream collection can overlap subject to pending-write/byte admission; one writer per worker, one acquired origin lock at a time, with immediate skip on inter-scope contention.",
+        "CacheBehavior": "Stored size metadata survives worker restart. Replacements do not count the replaced body twice. Bodies larger than the total budget stream uncached. Bounds intentionally reduce retention/hit rate for working sets exceeding the budget.",
+        "MechanismConfidence": "High for admission, persistent bounds, replacement accounting, restart behavior, and key-only eviction; insufficient evidence that bounded Blob staging or enumeration creates an independently actionable performance regression.",
+        "MagnitudeUncertainty": "Real working-set sizes and database-operation durations are unknown; no browser allocation or storage benchmarks were run.",
+        "Verdict": "No finding: the new work implements explicit bounded persistence off the resource-response path; generic objections to eviction or caching limits would not establish an unintended regression."
+      },
+      {
+        "Scenario": "Slow or failed cache persistence while many Electron resources load, including other worker scopes",
+        "CriticalPath": "A subsequent Electron resource needs a free host-body slot, not completion of earlier cache persistence. The changed cache finalizer releases ownership when cache-branch consumption ends.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "database",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:cacheResource/putCacheEntry",
+            "Operation": "Background cache enumeration, eviction, and put, including storage errors or delayed completion",
+            "Cardinality": "At most 64 pending writes and 64 MiB admitted bytes per worker; only one persistence attempt runs locally. Admission overflow skips caching rather than queueing unlimited bodies.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Cache.put existed, but its completion was one half of the joined host-slot finalizer; 32 slow writes could prevent later host requests.",
+            "CriticalPathEffect": "No longer holds a host slot after both streaming branches finish. Failures unwind byte/write counters and writer ownership."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:hostResourceResponseBodySemaphore/processResourceRequest",
+            "Operation": "Issue subsequent load-resource requests when body slots become available",
+            "Cardinality": "At most 32 active Electron window host response bodies per worker; completion can now start subsequent requests without waiting for cache storage.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same request boundary and 32-slot limit, but persistence prolonged slot ownership.",
+            "CriticalPathEffect": "Previously delayed by persistence; now dependent on streaming completion only."
+          },
+          {
+            "Kind": "other expensive boundary",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:putCacheEntry navigator.locks.request",
+            "Operation": "Coordinate scopes sharing the same origin without waiting",
+            "Cardinality": "One ifAvailable attempt per locally admitted serialized write; contention skips that write, not the resource response.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "No lock; writes could overlap across scopes.",
+            "CriticalPathEffect": "No inter-scope storage lock enters the consumer's critical path."
+          }
+        ],
+        "ScalingInput": "Resource bursts exceeding 32 host slots, up to 64 admitted persistence tasks per worker, aggregate admitted body bytes, and the number of scopes actually sharing an origin.",
+        "EffectiveConcurrency": "Existing 32 host-body slots remain; local storage concurrency is one, origin lock acquisition is non-waiting, and pending work is explicitly bounded.",
+        "CacheBehavior": "Delayed writes can produce temporary misses and admission/lock contention can skip optional cache fills. Successful warm revalidation is unchanged; failed persistence releases its counters so later writes may be admitted.",
+        "MechanismConfidence": "Very high: before/after finalizer ordering, semaphore acquisition, and storage-failure cleanup were traced.",
+        "MagnitudeUncertainty": "Storage stall duration and prevalence are unknown. The previous slot-starvation consequence is statically established and modeled by the added slow-storage coverage, not measured.",
+        "Verdict": "This fixes a concrete persistence-dependent resource-load stall, recorded through report_regression_fix with base-line blame. No new high-confidence regression found."
+      },
+      {
+        "Scenario": "Image/media previews, HEAD requests, and Range streaming",
+        "CriticalPath": "Client/host resolution, containment checks, and requested body bytes; Range headers are parsed before host issuance and forwarded to constrain the read.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC/filesystem",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:processResourceRequest; src/vs/workbench/contrib/webview/browser/webviewElement.ts:loadResource; src/vs/workbench/contrib/webview/browser/resourceLoading.ts:loadLocalResource",
+            "Operation": "Host resource request and provider read with position/length for a valid range",
+            "Cardinality": "One logical host request per fetch and one body stream for an authorized successful read; chunk count follows the requested bytes. HEAD and Range do not perform cache match or schedule the new cache writer.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same cache bypass, range forwarding, and streamed 206 response.",
+            "CriticalPathEffect": "Requested data must arrive before preview consumption; no added caching boundary is on this path."
+          }
+        ],
+        "ScalingInput": "Preview request count and requested byte ranges, not total persistent cache size.",
+        "EffectiveConcurrency": "Existing platform-specific host-body limits; Range streaming does not use the new persistence semaphore or lock.",
+        "CacheBehavior": "Ranges and HEAD remain outside GET-cache admission. Full GET image loads follow the bounded cache scenario; existing oversized-cache lookup logic is unchanged.",
+        "MechanismConfidence": "High: the unchanged cache-eligibility and 206 branches bypass the added write path.",
+        "MagnitudeUncertainty": "Preview sizes and application request patterns vary; no rendering measurements were performed.",
+        "Verdict": "No performance regression introduced on the Range/HEAD preview path."
+      },
+      {
+        "Scenario": "Service-worker upgrade, activation cleanup, and first load after the version bump",
+        "CriticalPath": "Registration/update, worker activation and old-version cleanup, then clients.claim before the webview's worker-ready path can proceed.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "network",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/index.html:workerReady",
+            "Operation": "Register/update service-worker.js using the expected version",
+            "Cardinality": "Registration per webview setup and explicit update when a prior controller exists, as before; expected version changes from 6 to 8.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same registration/update and controllerchange waiting, with expected version 6.",
+            "CriticalPathEffect": "Worker readiness precedes webview initialization."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:activate",
+            "Operation": "Enumerate CacheStorage names and remove older numeric resource-cache versions",
+            "Cardinality": "One cache-name listing per activation and one deletion for each older numeric resource-cache name, concurrently via Promise.all. The version bump makes the prior v6 cache eligible for the existing cleanup.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same versioned cleanup removed versions below 6; v6 remained active.",
+            "CriticalPathEffect": "Cleanup is awaited before clients.claim, unchanged placement; errors do not prevent claim."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/contrib/webview/browser/pre/service-worker.js:activate sw.clients.claim",
+            "Operation": "Claim webview clients after activation cleanup",
+            "Cardinality": "One claim per activation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same claim ordering.",
+            "CriticalPathEffect": "Enables controller readiness for the webview."
+          }
+        ],
+        "ScalingInput": "Number of retained numeric cache versions and one-time cold resource loads following the upgrade, not all cached-body reads.",
+        "EffectiveConcurrency": "Old-version deletions remain parallel; no newly serialized startup cleanup or per-entry migration.",
+        "CacheBehavior": "The bumped cache starts cold; old versions are removed rather than migrated or read. New cache size metadata subsequently supports restart-safe eviction.",
+        "MechanismConfidence": "High for the unchanged activation ordering and new version-specific cache selection.",
+        "MagnitudeUncertainty": "Deleting a large old cache may be slow, but deletion-before-claim and numeric-version cleanup predate this diff; no timing data establishes a separate new regression.",
+        "Verdict": "No actionable new regression: versioned invalidation and cleanup use the established lifecycle; there is no added body migration or enumeration on startup."
+      }
+    ],
+    "Summary": "Completed the performance-review pass across all three changed files and every diff page. Traced cache admission/eviction, replacement/restart behavior, resource IPC and filesystem paths, ETag revalidation, slow/failing storage, shared-origin locking, previews, and activation. No high-confidence diff-introduced performance findings qualified. Recorded the concrete fix separating Electron host-body slot lifetime from cache persistence, with provenance from base-line blame. Static read-only review; browser storage/allocation timings were not measured."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2027-01-02T18:46:56.458401381Z",
+    "CompletedAt": "2027-01-02T18:50:04.505907827Z",
+    "WallClockMilliseconds": 188047,
+    "ModelCalls": 9,
+    "InputTokens": 302049,
+    "OutputTokens": 7534,
+    "TotalTokens": 309583,
+    "ReasoningTokens": 2704,
+    "CacheReadTokens": 249108,
+    "CacheWriteTokens": 52914,
+    "APIDurationMilliseconds": 158710,
+    "ToolCalls": 29,
+    "NanoAIUnits": 23258980000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 249108,
+      "cache_write": 52914,
+      "input": 27,
+      "output": 7534
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}

@@ -1,0 +1,281 @@
+{
+  "PullRequest": {
+    "Number": 355428,
+    "Title": "agentHost: keep Next Action Prediction usage out of the agent's turn",
+    "Body": "## What breaks\n\ngithub/copilot-agent-runtime#62201 makes Next Action Prediction (NAP) spend visible in the session. Once our `@microsoft/copilot-sdk` pin moves past a release that contains it, the runtime emits `assistant.usage` for each suggestion NAP drafts. That event has `initiator: \"next-action-prediction\"`, NAP's own model (for example `gpt-6.1-sol`), `interactionType: \"conversation-background\"`, the suggestion's tokens and credits, and no agent ID. It can arrive during a turn, when NAP answers the agent's question, or between turns, when NAP drafts a suggestion after a turn ends.\n\n`CopilotAgentSession` treats every root `assistant.usage` as a model call of the agent. For a NAP event it would do the following.\n\nDuring a turn:\n\n- It replaces the turn's usage with the suggestion's. The response footer names the suggestion's model: its display name when it is a listed model, otherwise the picked model followed by \"(gpt-6.1-sol)\". On an Auto turn that hides Auto's pick. The context gauge shows the suggestion's prompt size, and on Auto it uses the suggestion model's context window.\n- It adds the suggestion's credits to the turn's cost. The footer, the persisted turn usage and `billedNanoAiu` in turn telemetry all include them.\n- It adds a row for the suggestion's model to the turn's per-model token totals, and counts the call as one of the turn's model calls in telemetry.\n- It stores the suggestion as the agent's own context usage, so a later subagent or compaction report carries it.\n\nDuring or between turns:\n\n- It sets the last seen model to the suggestion's. File edits, `/compact` usage and metered tool usage then name that model until the agent's next call.\n- It clears the agent's prompt-cache state, because the suggestion has another model and no cache expiry. The metrics refresh restores it one round trip later.\n\nAfter a cancelled turn, it logs \"assistant.usage emitted after cancellation\" as an error and skips the session total refresh.\n\nNothing crashes. With no active turn, the handlers already skip the turn state.\n\n## What does not change\n\n- The session total. `usage.getMetrics` `totalNanoAiu` includes NAP after #62201. VS Code shows it as the chat's session cost and as the session total in the usage widget, so suggestions keep counting there.\n- VS Code has no per-initiator breakdown. It reads neither `providerModelMetrics` nor `session.usage_record`, and its per-turn breakdowns should never hold suggestions. So there is no \"Suggestions\" row to add.\n- After #62201, `usage.getMetrics` keeps `currentModel` and the prompt-cache expiry as the agent's, so the metrics refresh needs no change.\n- The model response and utility completion sessions read `assistant.usage` too, but they never turn NAP on.\n- The Claude and Codex agents do not use the Copilot SDK session.\n\n## The fix\n\n- The turn handler for `assistant.usage` returns early when `initiator` is `\"next-action-prediction\"`.\n- The handler that refreshes the session total still runs for that usage, also after a cancelled turn. During a turn it re-emits the agent's own usage with the new session total.\n- While an abort is in flight, the turn stays active until `session.idle`. For that usage the handler then skips the turn's re-emit and traces it, instead of having `_emitAction` drop it with an error.\n\nThe check uses the string literal, because the pinned SDK (2.0.17-preview.2) exports no constant for it. SDK versions without #62201 never send that initiator, so the change does nothing until the pin bump.\n\nA suggestion's quota snapshot is no longer forwarded on the turn's usage. The agent's next call brings a fresh one.\n\n## Testing\n\n- A new test in `copilotAgentSession.test.ts` reports the agent's usage and then a NAP usage during a turn. It checks that the turn keeps the agent's model, tokens, credits and token totals, and that the session total includes the suggestion. Without the fix it fails, because the turn reports `gpt-6.1-sol`, 5000 input tokens and 0.8 credits instead of 0.5. With the fix it passes.\n- A second new test reports a NAP usage after `abort()` starts but before `session.idle`. It checks that the session total still includes the suggestion and that nothing logs \"chat/usage emitted after cancellation\". Without that part of the fix it logs the error once.\n- All of `copilotAgentSession.test.ts` passes (1898 tests).\n- TypeScript 7 finds no errors in `src/tsconfig.json`, which covers both files.\n- Hygiene (formatting, copyright and oxlint) passes on both files.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/355428",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "juliagongms",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "3d82c900b387d9694f7bdc6ebda7218fb334b910",
+    "HeadRef": "juliagongms/nap-usage-initiator",
+    "HeadSHA": "388e5313d216a1a1e4bc138ae384cea98029537e",
+    "CreatedAt": "2027-01-02T15:53:17Z",
+    "UpdatedAt": "2027-01-02T16:22:25Z",
+    "MergedAt": null,
+    "Labels": []
+  },
+  "Findings": [
+    {
+      "ID": "PERF-0D6F87A8D54B",
+      "Focus": "performance-review",
+      "Path": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts",
+      "Side": "RIGHT",
+      "Line": 14351,
+      "Severity": "low",
+      "Confidence": 0.93,
+      "ConfidenceRationale": "The new abort test establishes prediction usage arriving while cancellation is set and the turn remains active. The handler ordering directly proves the newly reached RPC and discarded result; _readContextAttribution and compactContextAttribution prove entry-wide allocations. Runtime event frequency and duration are not measured.",
+      "PerformanceCategory": "ipc",
+      "MechanismFamily": "eager-work",
+      "PerformanceResource": "metadata.getContextAttribution RPC responses and per-source objects, sets and maps allocated while compacting them.",
+      "PerformanceScaling": "For N root prediction usage events admitted during cancellation and E context-attribution entries (tool definitions, skills and MCP sources), this adds N attribution RPCs and O(N*E) response processing/allocation. Metrics coalescing does not coalesce these attribution reads.",
+      "PerformanceOutcome": "Avoidable IPC traffic and transient CPU/GC work after cancellation, with no attribution update delivered to the user.",
+      "ChangeCausality": "introduced",
+      "PreviousBehavior": "The early _shouldDropLateRootTurnEvent guard returned for cancelled root prediction events before either RPC. The PR intentionally adds billing refreshes, but also newly performs attribution reads whose results cannot be used.",
+      "ChangedBehavior": "Cancelled prediction usage now reaches metadata.getContextAttribution and compacts its full per-source response before returning without emitting turn usage. Refreshing authoritative billing is required, but fetching the discarded attribution is not.",
+      "CausalDiffEvidence": "At 14335, the added !isPrediction condition lets cancelled root prediction events bypass the old early return. The added cancellation check at 14351 runs only after _refreshSessionUsageMetrics() and _readContextAttribution() at 14349-14350, newly reaching the attribution RPC for events that previously performed neither read.",
+      "Title": "Skip discarded context-attribution reads for cancelled predictions",
+      "Impact": "When prediction usage arrives after Stop, a tool-heavy session unnecessarily transfers and processes its full context-attribution list, increasing IPC traffic and transient CPU/GC allocation while the resulting turn update is discarded. An overlapping burst issues one attribution RPC per prediction event, not one per metrics refresh.",
+      "Evidence": "abort() sets _dropLateRootTurnEvents at 9450. The async usage listener now admits predictions at 14335, awaits metrics, then calls _readContextAttribution before checking cancellation at 14351. _readContextAttribution at 4362-4381 calls session.rpc.metadata.getContextAttribution and compactContextAttribution; agentUsageMeta.ts:370-447 copies every returned source entry and scans them into sets/maps. The attribution read is not throttled, even when the preceding metrics reads coalesce.",
+      "Recommendation": "After awaiting _refreshSessionUsageMetrics(), return for a missing turn or cancelled prediction before calling _readContextAttribution(). Keep the billing refresh before the guard so session totals still update."
+    }
+  ],
+  "RegressionFixes": null,
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "eager-work",
+      "boundary-fanout",
+      "missing-coalescing",
+      "serialization-allocation",
+      "cache-lifecycle",
+      "concurrency-burst",
+      "unbounded-retention"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Prediction usage arrives during an active, non-cancelled agent turn.",
+        "CriticalPath": "The agent's own usage is reported synchronously by its ordinary usage event. Prediction billing freshness waits for usage.getMetrics; optional turn enrichment additionally waits for context attribution. SDK event delivery does not await the async listener, so these reads do not block sending, streaming or turn completion.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_refreshSessionUsageMetrics",
+            "Operation": "SDK session.rpc.usage.getMetrics",
+            "Cardinality": "One read per isolated event; an isolated burst arriving while the first read is pending collapses to that read plus one follow-up. At most one metrics read is in flight per session.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same metrics refresh ran for active non-cancelled prediction usage.",
+            "CriticalPathEffect": "Required for fresh session billing, not for agent streaming or completion."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_readContextAttribution",
+            "Operation": "SDK session.rpc.metadata.getContextAttribution and entry-wide response normalization/compaction",
+            "Cardinality": "One per root prediction usage event, even when metrics coalesce; each response contains E per-source entries.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same root prediction events fetched attribution before this PR.",
+            "CriticalPathEffect": "Delays optional usage enrichment only."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/chatContributions/persistedTurnUsage/persistedTurnUsageContribution.ts:_trackTurnUsage; src/vs/platform/agentHost/node/sessionDatabase.ts:setTurnUsage",
+            "Operation": "JSON.stringify the turn usage and queue INSERT OR IGNORE plus INSERT OR REPLACE for its turn row.",
+            "Cardinality": "One write request per emitted root ChatUsage; database turn-usage mutations are sequenced. Predictions lose their immediate report and retain at most their optional enrichment report.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Active predictions produced an immediate turn report plus an optional enriched report, each reaching persistence.",
+            "CriticalPathEffect": "Fire-and-forget persistence is outside SDK event and turn completion progress."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/agentHost/node/protocolServerHandler.ts:_recordAndBroadcastAction/_broadcastAction/_sendAction",
+            "Operation": "Retain a bounded replay envelope and send its JSON-RPC action to relevant connected subscribers.",
+            "Cardinality": "One envelope per emitted action, delivered only to relevant connected clients. Prediction turn-action count is reduced, not increased.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same broadcast machinery received both immediate and optional enriched prediction turn reports.",
+            "CriticalPathEffect": "Clients consume usage asynchronously; no newly introduced renderer or layout operation."
+          }
+        ],
+        "ScalingInput": "N completed prediction model calls and E attribution sources, not N calls per tool or per client. Context processing is O(N*E); outgoing turn usage holds compacted attribution. The diff removes the immediate prediction-specific turn report.",
+        "EffectiveConcurrency": "Metrics reads are serialized per session by Throttler, with one shared pending follow-up for events arriving during an in-flight read. Attribution reads remain per root usage event and can overlap after a shared metrics result. Enrichment guards suppress stale results. These behaviors predate the PR.",
+        "CacheBehavior": "No completed-result cache is used for either RPC. Overlapping metrics requests coalesce; isolated requests still perform a read. Attribution does not coalesce or negatively cache failures. Prediction events now leave the agent's prompt-cache generation/state untouched; subsequent authoritative metrics still refresh it. Prompt-cache writes no-op on equal state.",
+        "MechanismConfidence": "High confidence in the call path, coalescing and reduced immediate reporting from the handlers, Throttler implementation and persistence/broadcast consumers.",
+        "MagnitudeUncertainty": "Runtime prediction frequency, attribution size and SDK round-trip duration are not measured. SDK internal processing is outside the supplied repository.",
+        "Verdict": "No regression on the active non-cancelled path: existing RPC cardinality is preserved and synchronous bookkeeping, persistence and broadcasts are reduced."
+      },
+      {
+        "Scenario": "Prediction usage arrives between ordinary completed turns, without cancellation.",
+        "CriticalPath": "Only fresh chat/session billing requires a metrics result. There is no turn to enrich. The existing attribution read occurs after billing publication and is not awaited by the SDK event emitter.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:14349/_refreshSessionUsageMetrics",
+            "Operation": "Refresh authoritative session usage and publish changed billing.",
+            "Cardinality": "One per isolated event, coalesced during overlapping reads.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Non-cancelled root usage already refreshed session metrics with no active turn.",
+            "CriticalPathEffect": "Only billing freshness waits for this result."
+          },
+          {
+            "Kind": "IPC/serialization",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:14350/_readContextAttribution",
+            "Operation": "Read and compact the full context-attribution response, then return because turnId is empty.",
+            "Cardinality": "One attribution RPC and O(E) processing per root event.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The attribution read already preceded the no-turn guard. Its existing unnecessary work is not reported as a new issue.",
+            "CriticalPathEffect": "Off the billing critical path and not awaited by an active turn."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/agentHost/node/chatContributions/chatUsage/chatUsageContribution.ts:_publishChatUsage; src/vs/platform/agentHost/node/protocolServerHandler.ts:_sendAction",
+            "Operation": "Dispatch changed billing through session metadata and broadcast to relevant subscribers.",
+            "Cardinality": "At most one billing metadata change per metrics refresh with a changed total/status; equal usage is suppressed.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same changed session total followed the same metadata/broadcast path.",
+            "CriticalPathEffect": "Makes updated session billing visible asynchronously."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_queueCatalogSync/_persistListVisibleSessionStateNow",
+            "Operation": "Conditionally persist list-visible session metadata via catalog snapshot read and synchronization.",
+            "Cardinality": "Conditional on an eligible unsurfaced session with a captured catalog source; per-session background writes coalesce trailing updates. No per-tool database fan-out.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Changed billing metadata already used this conditional, coalesced persistence path.",
+            "CriticalPathEffect": "Background catalog persistence does not block usage event delivery."
+          }
+        ],
+        "ScalingInput": "N completed background prediction calls and E context-attribution sources. This is not per keystroke or per registered tool.",
+        "EffectiveConcurrency": "One metrics read in flight per session with one coalesced pending follow-up. Attribution remains one potentially overlapping read per root prediction event.",
+        "CacheBehavior": "Warm and cold events both refresh metrics; equal total/status suppresses billing publication. Prompt-cache writes deduplicate identical state. Attribution failures are traced without caching. The prediction-specific synchronous handler now avoids clearing/replacing prompt-cache metadata.",
+        "MechanismConfidence": "High confidence: no-turn handling, equal-value suppression and catalog scheduling are visible in the inspected consumers.",
+        "MagnitudeUncertainty": "The prevalence of unsurfaced sessions and the external runtime's background-prediction cadence are unknown.",
+        "Verdict": "No introduced regression; the metrics/attribution boundaries already existed on this scenario and prediction-specific cache metadata churn is removed."
+      },
+      {
+        "Scenario": "Prediction usage arrives after Stop while cancellation suppresses root turn events.",
+        "CriticalPath": "The PR intentionally refreshes session billing after cancellation. The billing signal is published inside the metrics refresh, before attribution. Stop/abort and SDK idle do not await this usage listener. The newly fetched attribution is discarded by the added cancellation/no-turn guard.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:14335,14349/_refreshSessionUsageMetrics",
+            "Operation": "Refresh authoritative usage after cancelled prediction events.",
+            "Cardinality": "One per isolated event; an isolated overlapping burst uses the active read and one shared follow-up, with metrics concurrency one per session.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "The early late-root-event guard dropped prediction usage before metrics refresh.",
+            "CriticalPathEffect": "Required for correct post-cancellation billing freshness; off the abort completion path."
+          },
+          {
+            "Kind": "IPC/serialization",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:14350-14351/_readContextAttribution; src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts:370-447",
+            "Operation": "Fetch the full context-attribution response, copy its source entries and compact it into sets/maps, then discard it because cancellation prevents turn usage emission.",
+            "Cardinality": "One newly reached attribution RPC per root prediction event, independently of metrics coalescing, with O(E) processing/allocation for each response.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Cancelled root prediction events returned before this RPC and performed no attribution response processing.",
+            "CriticalPathEffect": "Not needed for billing, Stop or turn progress; it adds avoidable IPC and transient CPU/GC work after cancellation."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_publishSessionUsage; src/vs/platform/agentHost/node/chatContributions/chatUsage/chatUsageContribution.ts:_publishChatUsage; src/vs/platform/agentHost/node/protocolServerHandler.ts:_sendAction",
+            "Operation": "Publish changed session billing as session metadata and broadcast it to relevant subscribers.",
+            "Cardinality": "At most one changed billing publication per completed metrics refresh, suppressed for equal totals/status. No ChatUsage turn action is emitted after the cancellation guard.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "These cancelled prediction events published no refreshed session total. The machinery itself is unchanged.",
+            "CriticalPathEffect": "Necessary asynchronous delivery of the refreshed billing total."
+          },
+          {
+            "Kind": "database",
+            "Location": "src/vs/platform/agentHost/node/agentService.ts:_queueCatalogSync/_persistListVisibleSessionStateNow",
+            "Operation": "Conditionally persist the refreshed session metadata through catalog synchronization.",
+            "Cardinality": "Only eligible unsurfaced session updates reach this path; writes are background, per-session and trailing-coalesced. No per-turn usage write is emitted by the cancelled prediction listener.",
+            "IntroducedByDiff": true,
+            "PreviousBehavior": "Dropped cancelled prediction events did not produce a new billing metadata update for catalog persistence.",
+            "CriticalPathEffect": "Off abort completion and event delivery; preserves the intentionally refreshed billing metadata."
+          }
+        ],
+        "ScalingInput": "N completed prediction usage events during cancellation and E context-attribution sources, including tool definitions, skills and MCP sources. Added attribution cost is N RPCs and O(N*E) host response processing, not E RPCs per event.",
+        "EffectiveConcurrency": "Metrics remain serialized and coalesced per session. For N admitted root prediction events, their continuations each issue an attribution RPC; a shared metrics result can therefore release overlapping attribution reads. There is no attribution coalescer or global limiter on this listener.",
+        "CacheBehavior": "Metrics use in-flight coalescing, not a warm-result cache. Attribution has no positive or negative cache. Equal billing values suppress publication. The first usage handler now skips predictions, so it does not invalidate the agent's prompt-cache state.",
+        "MechanismConfidence": "High confidence: abort sets the cancellation flag, the new test demonstrates this event timing, and the changed guard now admits the event before the two RPCs. Source-entry copying and lack of attribution coalescing are directly visible.",
+        "MagnitudeUncertainty": "No timings were measured. The number of post-Stop prediction events and the size of tool-heavy attribution lists vary; this limits severity to low, not confidence in the added discarded read.",
+        "Verdict": "One low-severity eager-work finding submitted: move the cancellation/no-turn check after metrics but before attribution, retaining the intentional billing refresh."
+      },
+      {
+        "Scenario": "Ordinary root/subagent model usage, session initialization and long-lived listener ownership.",
+        "CriticalPath": "Ordinary usage retains synchronous turn accounting and asynchronous metrics/enrichment. Initialization call sites are unchanged. Subagent usage does not request parent context attribution. SDK usage subscriptions are owned by the existing disposable store.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts:_refreshSessionUsageMetrics/_readContextAttribution",
+            "Operation": "Existing usage metrics and root-only context-attribution reads.",
+            "Cardinality": "Metrics coalesce per session; attribution is one per ordinary root event and zero for mapped subagent events.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical ordinary-event boundary placement and cardinality.",
+            "CriticalPathEffect": "Only asynchronous billing/usage enrichment waits; startup call sites are not modified."
+          },
+          {
+            "Kind": "database/serialization",
+            "Location": "src/vs/platform/agentHost/node/chatContributions/persistedTurnUsage/persistedTurnUsageContribution.ts:_trackTurnUsage; src/vs/platform/agentHost/node/sessionDatabase.ts:setTurnUsage",
+            "Operation": "Serialize and sequence persisted root turn usage.",
+            "Cardinality": "One request per emitted ordinary root usage report; child chats and empty turn IDs are skipped.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same persistence operations and sequencing.",
+            "CriticalPathEffect": "Fire-and-forget persistence, unchanged."
+          },
+          {
+            "Kind": "IPC/network",
+            "Location": "src/vs/platform/agentHost/node/protocolServerHandler.ts:_recordAndBroadcastAction/_sendAction",
+            "Operation": "Broadcast existing usage and metadata actions to relevant clients.",
+            "Cardinality": "Same ordinary-event action counts and subscriber filtering; replay storage remains bounded.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same protocol delivery and retained replay envelopes.",
+            "CriticalPathEffect": "Unchanged asynchronous client state delivery."
+          }
+        ],
+        "ScalingInput": "Ordinary completed model calls and active subagents. The added initiator comparison is constant work; no new collection, listener, retained history or startup allocation is introduced.",
+        "EffectiveConcurrency": "Ordinary metrics share the same per-session throttler as prediction and tool usage. Subagent events skip attribution; root attribution concurrency is unchanged. Turn-usage database mutations remain sequenced.",
+        "CacheBehavior": "Normal prompt-cache updates and authoritative metrics refresh generations are unchanged. Equal prompt-cache state and billing snapshots remain deduplicated. Existing disposable ownership and bounded protocol replay retention are preserved.",
+        "MechanismConfidence": "High confidence that non-prediction paths and ownership are preserved: the helper is a string comparison, subscriptions remain store-owned and both listeners retain their ordinary-event behavior.",
+        "MagnitudeUncertainty": "External SDK internals and measured renderer/runtime performance are not available in this static review.",
+        "Verdict": "No additional introduced performance issue or sufficiently evidenced historical performance-regression fix; the other changes primarily correct usage attribution."
+      }
+    ],
+    "Summary": "Reviewed all two changed files and all diff pages in the performance-review pass against base 3d82c900b387d9694f7bdc6ebda7218fb334b910. Traced usage delivery, cancellation, metrics coalescing, attribution serialization, prompt-cache lifecycle, persistence and protocol delivery. Submitted one low-severity finding for newly fetched and discarded attribution after cancelled prediction usage. No concrete historical performance regression fix qualified for blame-based learning."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "/responses",
+      "ws:/responses"
+    ],
+    "StartedAt": "2027-01-02T18:50:08.001884243Z",
+    "CompletedAt": "2027-01-02T18:55:28.652054433Z",
+    "WallClockMilliseconds": 320650,
+    "ModelCalls": 16,
+    "InputTokens": 952001,
+    "OutputTokens": 9829,
+    "TotalTokens": 961830,
+    "ReasoningTokens": 3167,
+    "CacheReadTokens": 858283,
+    "CacheWriteTokens": 93670,
+    "APIDurationMilliseconds": 202117,
+    "ToolCalls": 59,
+    "NanoAIUnits": 41838930000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 858283,
+      "cache_write": 93670,
+      "input": 48,
+      "output": 9829
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
