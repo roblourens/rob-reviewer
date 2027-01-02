@@ -1,0 +1,172 @@
+{
+  "PullRequest": {
+    "Number": 355400,
+    "Title": "Extension host: skip link parsing on lines without a filesystem URI separator",
+    "Body": "\u003c!-- Thank you for submitting a Pull Request. Please:\n* Read our Pull Request guidelines:\n  https://github.com/microsoft/vscode/wiki/How-to-Contribute#pull-requests\n* Associate an issue with the Pull Request.\n* Ensure that the code is up-to-date with the `main` branch.\n* Include a description of the proposed changes and how to test them.\n--\u003e\n\nFixes #350737\n\nThe built-in Git extension registers a filesystem provider, so even a JSON file with no filesystem links gets scanned in the extension host. On the reported 25 MB fixture, five explicit requests averaged **291 ms → 105 ms** of sampled time in `FsLinkProvider` on Linux (64% less).\n\nEvery link this provider accepts contains `:/` on one line. Pass an empty line to the existing parser when that separator is absent, preserving line numbers and leaving candidate lines untouched. Requests that arrive already cancelled or with no registered schemes return before reading the document. The scan still visits each line synchronously; this does not add mid-scan cancellation, a full-document copy or a size cutoff.\n\n[Verification steps and before/after measurements](https://github.com/microsoft/vscode/issues/350737#issuecomment-8299340044)\n\n- Compared the public link API in Code OSS before and after the change. Targets, ranges and tooltips matched for quoted JSON, custom filesystems, edits and undo, scheme disposal and re-registration, and URI boundary cases.\n- The new regression test checks repeated requests without a timing threshold. Removing only the separator check produced 134 state transitions instead of zero.\n- Client compilation, targeted Oxlint and all 163 tests in five Electron suites passed.\n",
+    "URL": "https://github.com/microsoft/vscode/pull/355400",
+    "State": "open",
+    "Draft": false,
+    "AuthorLogin": "dmitrivMS",
+    "AuthorAssociation": "MEMBER",
+    "BaseRef": "main",
+    "BaseSHA": "3d82c900b387d9694f7bdc6ebda7218fb334b910",
+    "HeadRef": "fix/linux-fs-links-350737",
+    "HeadSHA": "33b48fbe37592799949b1cc3bf86bb25aab52ca7",
+    "CreatedAt": "2027-01-02T05:00:12Z",
+    "UpdatedAt": "2027-01-02T05:27:17Z",
+    "MergedAt": null,
+    "Labels": [
+      "extension-host",
+      "perf"
+    ]
+  },
+  "Findings": [],
+  "RegressionFixes": [
+    {
+      "FixedPath": "src/vs/workbench/api/common/extHostFileSystem.ts",
+      "FixedSide": "RIGHT",
+      "FixedLine": 101,
+      "BasePath": "src/vs/workbench/api/common/extHostFileSystem.ts",
+      "BaseLine": 97,
+      "IntroducingPath": "src/vs/workbench/api/node/extHostFileSystem.ts",
+      "IntroducingCommit": "4ac76090d4862ad20bc3e7fe1d0330a9337bd1a4",
+      "MechanismFamily": "repeated-work",
+      "PerformanceCategory": "cpu",
+      "Mechanism": "Wildcard filesystem-link detection synchronously scanned all document characters with a JavaScript state machine on every request, even in large link-free documents. Scheme-machine caching did not cache scan results, so each explicit request or debounced edit repeated the same character-wise work on the shared extension-host thread.",
+      "Symptom": "Large synced link-free documents cause unnecessary extension-host CPU work and delay document-link completion and other extension-host callbacks on each scan. This is established statically by the synchronous character loop and repeated request path, not by independently reproduced timing measurements.",
+      "FixedBehavior": "Lines without the required separator still incur an in-memory line read and native substring search, but no per-character JavaScript link-parser loop or state-machine transitions. Candidate lines retain the existing parser and line numbers. Cancelled requests and requests after removal of the last scheme additionally return before scanning.",
+      "Evidence": "Deleted base line 97 returned every document line unchanged to LinkComputer.computeLinks. FsLinkProvider is registered with selector '*' once any filesystem provider registers (extHostFileSystem.ts:147-154); the built-in Git provider registers 'git' (extensions/git/src/fileSystemProvider.ts:58). LinkComputer.computeLinks iterates every character of every supplied line and calls stateMachine.nextState while looking for a scheme (linkComputer.ts:230-326), including lines with no possible URI. LinkDetector invokes providers on model opening and debounced edits, while _executeLinkProvider also invokes them explicitly; getLinks awaits all providers. Added line 101 returns an empty string for lines lacking ':/' and the repeated-request test asserts zero nextState calls on such a document. Both transition edges required for an accepted filesystem link explicitly require ':' then '/' (extHostFileSystem.ts:80-82). Blame of the removed line identifies the state-machine link-detection introducing commit.",
+      "Confidence": 0.96
+    }
+  ],
+  "Analysis": {
+    "RelevantIssueFamilies": [
+      "repeated-work",
+      "eager-work",
+      "missing-coalescing",
+      "cache-lifecycle",
+      "serialization-allocation"
+    ],
+    "Scenarios": [
+      {
+        "Scenario": "Open, edit, or explicitly request links in a large link-free document while Git or another filesystem provider is registered.",
+        "CriticalPath": "LinkDetector schedules scans on opening and after debounced edits; explicit _executeLinkProvider requests bypass that debounce. getLinks awaits all providers before returning results or updating link decorations. The filesystem provider performs its scan synchronously on the extension-host thread; this is not a file-opening prerequisite, but blocks link completion and other extension-host callbacks while running.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadLanguageFeatures.ts:$registerDocumentLinkProvider/provideLinks; src/vs/workbench/api/common/extHostLanguageFeatures.ts:$provideDocumentLinks",
+            "Operation": "Send document URI and cancellation token to the extension host and return the provider result.",
+            "Cardinality": "One request/response exchange for the shared filesystem-link provider per getLinks invocation, not one per scheme or line. A link-free result is returned as undefined by LinkProviderAdapter.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same request/response exchange occurred, but the provider returned every line to the JavaScript character parser even without a possible filesystem URI.",
+            "CriticalPathEffect": "Link aggregation waits for this response, so reducing synchronous extension-host parsing shortens that provider's contribution to completion latency."
+          }
+        ],
+        "ScalingInput": "One shared filesystem-link provider per ExtHostFileSystem instance, regardless of registered scheme count. Each request reads L lines from the already-synchronized document, with B total characters; models above the 50 MB sync limit are excluded from automatic LinkDetector scanning. Tens-of-megabytes documents below that limit are realistic.",
+        "EffectiveConcurrency": "getLinks requests distinct providers in parallel, but this provider's JavaScript scan runs synchronously on its extension-host event loop. Automatic edit scans are coalesced by a RunOnceScheduler with adaptive 1–4 second debounce; explicit requests have no additional scan cache or coalescing. The diff does not change scheduling.",
+        "CacheBehavior": "The scheme state machine is lazily cached and invalidated on scheme addition/removal. Document lines are already in memory. There is no positive or negative scan-result cache: repeated requests still read each line and perform includes. The diff eliminates JavaScript character parsing for lines without ':/' on both cold and warm requests.",
+        "MechanismConfidence": "High: wildcard registration, Git registration, synchronous parser loops, repeated request paths, debounce behavior, and in-memory line access were traced directly. The added test explicitly asserts zero state transitions across repeated link-free requests.",
+        "MagnitudeUncertainty": "No timings were independently measured. Exact CPU savings depend on line count, line lengths, document content, and runtime substring-search implementation; PR timing claims were not treated as measurements from this review.",
+        "Verdict": "No introduced regression. Native separator search replaces avoidable JavaScript character scanning on noncandidate lines. The previous repeated-work mechanism was recorded as a regression fix with blame provenance."
+      },
+      {
+        "Scenario": "Detect and return links in documents containing custom filesystem URIs or other ':/' candidates.",
+        "CriticalPath": "The same main-thread request awaits a synchronous extension-host scan, link conversion, response, and merging before decoration updates or explicit API completion. Candidate lines are passed unchanged to the authoritative parser.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadLanguageFeatures.ts:$registerDocumentLinkProvider/provideLinks",
+            "Operation": "Request document links and return converted link DTOs.",
+            "Cardinality": "One exchange per shared provider invocation, carrying K accepted links; no per-link IPC or filesystem validation.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Same exchange and accepted-link payload cardinality; candidate lines previously went straight to the same parser.",
+            "CriticalPathEffect": "Response is awaited by getLinks before results are available."
+          },
+          {
+            "Kind": "serialization",
+            "Location": "src/vs/workbench/api/common/extHostLanguageFeatures.ts:LinkProviderAdapter.provideLinks; src/vs/workbench/api/browser/mainThreadLanguageFeatures.ts:provideLinks",
+            "Operation": "Convert accepted DocumentLinks to DTOs and revive them on the main thread.",
+            "Cardinality": "O(K) conversions and corresponding URI/range payloads, unchanged for candidate lines.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical link conversion and result delivery without the preliminary separator check.",
+            "CriticalPathEffect": "Conversions precede response delivery and link aggregation."
+          }
+        ],
+        "ScalingInput": "B document characters, C characters on candidate lines, and K accepted links. There is still one shared provider scan, not one scan per registered scheme. The extra substring search examines each line only until the first separator or end of line.",
+        "EffectiveConcurrency": "Other providers may be awaited in parallel, while this scan and conversion remain synchronous on the extension-host event loop. No new parallel work, subprocesses, or per-link resource reads are introduced.",
+        "CacheBehavior": "Cold requests construct the cached scheme state machine; warm requests reuse it. Neither version caches scan results. FsLinkProvider has no resolveDocumentLink method, so LinkProviderAdapter does not retain link arrays in its resolve cache.",
+        "MechanismConfidence": "High confidence in preserved parser execution and boundary cardinality. No evidence of changed allocation lifetime, per-link I/O, or amplified serialization.",
+        "MagnitudeUncertainty": "Candidate-heavy documents add a native substring search before the unchanged parser. Its measured cost is unknown; no high-confidence material degradation is established from this extra cheap prefilter alone.",
+        "Verdict": "No reportable performance regression. Candidate parsing and output costs remain unchanged, and noncandidate lines do less work; speculative overhead from the native prefilter is insufficient for a finding."
+      },
+      {
+        "Scenario": "A link request reaches the provider already cancelled, or after the last filesystem scheme is removed.",
+        "CriticalPath": "The new guard returns an empty array before state-machine initialization or any document line read. LinkProviderAdapter turns the empty result into undefined. Existing request IPC may already have occurred and is not eliminated by the guard.",
+        "ExpensiveBoundaries": [
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/browser/mainThreadLanguageFeatures.ts:provideLinks; src/vs/workbench/api/common/extHostLanguageFeatures.ts:_withAdapter/$provideDocumentLinks",
+            "Operation": "Deliver a document-link request and return the empty result, or race request cancellation.",
+            "Cardinality": "At most the existing one exchange per shared provider invocation; the new guard does not issue another call.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "The same request path invoked the synchronous scan before LinkProviderAdapter's post-scan cancellation check or _withAdapter's cancellation race could finish.",
+            "CriticalPathEffect": "The provider no longer delays this request with a full scan after it has become unnecessary."
+          },
+          {
+            "Kind": "IPC",
+            "Location": "src/vs/workbench/api/common/extHostFileSystem.ts:registerFileSystemProvider and returned disposal callback",
+            "Operation": "Register the shared link provider once, register filesystem schemes, and unregister a filesystem provider on disposal.",
+            "Cardinality": "One link-provider registration on first filesystem registration, plus one filesystem registration/unregistration per scheme lifetime; none per document line. Shared link-provider registration remains until ExtHostFileSystem disposal.",
+            "IntroducedByDiff": false,
+            "PreviousBehavior": "Identical registration/disposal boundaries, but the still-registered shared link provider continued reading and parsing documents after its last scheme was removed.",
+            "CriticalPathEffect": "Registration enables wildcard link requests; later scheme disposal leaves the shared provider callable, making the new zero-scheme guard relevant. These boundaries are lifecycle work, not part of each scan."
+          }
+        ],
+        "ScalingInput": "Constant provider work for an already-cancelled token or zero schemes, replacing an L-line/B-character scan. _withAdapter calls the adapter before racing cancellation, so entry cancellation can reach the provider through the normal adapter path.",
+        "EffectiveConcurrency": "Immediate synchronous return; existing IPC and cancellation races remain unchanged. No new queued or concurrent operations.",
+        "CacheBehavior": "Removing a scheme invalidates the state machine. The guard avoids rebuilding it when no schemes remain. It adds no negative cache, keys, retained document references, or invalidation requirements. Cancellation arriving during the synchronous scan remains unchanged and cannot interrupt it.",
+        "MechanismConfidence": "High: entry guard, adapter callback ordering, registration ownership, scheme invalidation, disposal, and added lineAt call-count assertions were inspected.",
+        "MagnitudeUncertainty": "Frequency of already-cancelled deliveries and intervals with zero schemes is unknown; savings scale with the document that would otherwise be scanned.",
+        "Verdict": "No introduced regression. The change bounds unnecessary work without adding boundary calls or retained state."
+      }
+    ],
+    "Summary": "Completed the performance-review pass over the full two-file inventory and all diff pages, tracing scanner, document storage, adapter/RPC conversion, scheduler, Git registration, cache ownership, and disposal. No high-confidence diff-introduced performance findings qualified. Recorded the eliminated repeated full-character scan as an internal regression fix using base line 97 and its introducing commit. Review was static; no code was modified or repository scripts executed."
+  },
+  "Stats": {
+    "Model": "gpt-6.1-sol",
+    "ActualModels": [
+      "gpt-6.1-sol"
+    ],
+    "ReasoningEffort": "high",
+    "ActualReasoningEfforts": [
+      "high"
+    ],
+    "APIEndpoints": [
+      "ws:/responses"
+    ],
+    "StartedAt": "2027-01-02T05:42:27.612182181Z",
+    "CompletedAt": "2027-01-02T05:46:02.488741895Z",
+    "WallClockMilliseconds": 214876,
+    "ModelCalls": 12,
+    "InputTokens": 348411,
+    "OutputTokens": 5710,
+    "TotalTokens": 354121,
+    "ReasoningTokens": 1546,
+    "CacheReadTokens": 307600,
+    "CacheWriteTokens": 40775,
+    "APIDurationMilliseconds": 137981,
+    "ToolCalls": 32,
+    "NanoAIUnits": 18986950000,
+    "ModelBillingMultipliers": [
+      1
+    ],
+    "BillingTokensByType": {
+      "cache_read": 307600,
+      "cache_write": 40775,
+      "input": 36,
+      "output": 5710
+    },
+    "USDollars": null,
+    "CostNote": "Copilot SDK reports nano-AI units and model billing multipliers; it does not provide a USD conversion."
+  }
+}
